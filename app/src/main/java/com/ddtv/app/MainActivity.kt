@@ -115,7 +115,7 @@ class MainActivity : AppCompatActivity() {
         // 全局崩溃捕获（BBDownAndroid 同款：崩溃日志写 logs/crash_*.txt，DebugServer/设置页可查看）
         CrashHandler.install(this)
         // 调试服务器默认关闭，设置页可开启（默认关避免局域网他人访问）
-        if (RoomManager.settings.debugServer) DebugServer.start()
+        if (RoomManager.settings.debugServer) DebugServer.start(allowLan = true)
 
         // 注册 SAF 文件选择器（修复工具用）
         MainActivity.registerFilePicker(filePicker)
@@ -258,26 +258,13 @@ class MainActivity : AppCompatActivity() {
             if (RoomManager.settings.remuxAfterLive) {
                 // 仅录音频模式（含语音房）：段结束已提取 m4a；残留 flv 是提取失败品，不再转无视频流的 mp4
                 val audioOnly = RoomManager.getRoom(roomId)?.effectiveAudioOnly == true
+                // 统一交给 RepairTaskManager（单消费者串行队列）：
+                // 原实现"一文件一线程"在分段录制(10+ 段)+多房间同播时会同时拉起十几个 FFmpeg
+                // 会话，内存/CPU 打满导致系统杀进程（本项目"卡顿闪退"的已知机理）。
                 files.filter { !(audioOnly && it.endsWith(".flv")) }.forEach { f ->
-                    Thread({
-                        var out: String? = null
-                        if (f.endsWith(".flv")) {
-                            out = FFmpegRemux.remux(f, roomId)
-                            if (out == null) {
-                                // FLV 尾部截断常见：用 repair 模式忽略错误兜底
-                                Logger.w("Main", "转封装失败，尝试容错修复: ${f.substringAfterLast('/')}")
-                                bridge.pushLog(roomId, "warn", "转封装失败，尝试容错修复…")
-                                out = FFmpegRepair.repair(f, "repair")
-                            }
-                        } else if (f.endsWith(".mp4")) {
-                            // HLS 拼接的 fmp4：停止时尾部可能不完整，用 repair 生成标准 mp4
-                            out = FFmpegRepair.repair(f, "repair")
-                        }
-                        bridge.pushLog(roomId, if (out != null) "info" else "warn",
-                            if (out != null) "转封装完成: ${out.substringAfterLast('/')}"
-                            else "转封装失败: ${f.substringAfterLast('/')}")
-                        bridge.pushToJs("""{"type":"files_changed"}""")
-                    }, "Remux-$roomId").start()
+                    com.ddtv.app.core.RepairTaskManager.submit(
+                        f, if (f.endsWith(".flv")) "remux" else "repair"
+                    )
                 }
             }
         }

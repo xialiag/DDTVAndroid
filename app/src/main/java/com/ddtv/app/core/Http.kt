@@ -72,15 +72,16 @@ object Http {
     /** POST 字节流，指定 Content-Type */
     fun postBytes(
         url: String, body: ByteArray, contentType: String,
-        extraCookie: String = "", referer: String = ""
+        extraCookie: String = "", referer: String = "",
+        timeoutMs: Int = 30_000
     ): ByteArray {
         var conn: HttpURLConnection? = null
         try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 instanceFollowRedirects = true
-                connectTimeout = 10000
-                readTimeout = 30000
+                connectTimeout = minOf(10_000, timeoutMs)
+                readTimeout = timeoutMs
                 setRequestProperty("User-Agent", userAgent)
                 setRequestProperty("Accept-Encoding", "gzip, deflate")
                 setRequestProperty("Accept", "*/*")
@@ -141,7 +142,9 @@ object Http {
 
     private fun decodeStream(conn: HttpURLConnection, raw: InputStream): ByteArray {
         val code = conn.responseCode
-        val stream: InputStream = if (code in 200..399) raw else conn.errorStream ?: raw
+        // 错误响应可能没有 body（errorStream 为 null）。此时不能回退到 raw：
+        // HttpURLConnection 已把 raw 消费/关闭，二次读会抛 IOException 并掩盖真实状态码。
+        val stream: InputStream = if (code in 200..399) raw else (conn.errorStream ?: return ByteArray(0))
         val encoding = conn.contentEncoding ?: ""
         val decoded: InputStream = when (encoding) {
             "gzip" -> GZIPInputStream(stream)

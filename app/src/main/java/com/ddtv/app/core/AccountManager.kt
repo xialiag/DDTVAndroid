@@ -311,6 +311,9 @@ object AccountManager {
         polling.set(false)
         pollThread?.interrupt()
         pollThread = null
+        // 清掉二维码状态：否则下次打开登录页会复用已失效的 qrcode key/图片
+        currentKey = ""
+        qrUrl = ""
     }
 
     /** 从外部粘贴 Cookie 登录 */
@@ -350,6 +353,7 @@ object AccountManager {
         // 期间会用已清空的 Cookie 反复请求，可能触发风控。
         WatchHeartbeat.stopAll()
         BiliLiveApi.clearFollowCache()   // 换号/登出后不得复用上一个账号的关注列表
+        BiliLiveApi.resetSessionBuvid()  // 换号重生成指纹，避免新旧账号共用同一设备标识
         listener?.onLoginStateChanged(null)
         Logger.i("Account", "已退出登录")
     }

@@ -11,6 +11,13 @@ object CoverCache {
     private val inflight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val negative = java.util.concurrent.ConcurrentHashMap<String, Long>()  // key -> 失败时间戳
 
+    /** 缓存目录总字节上限：录制的嵌入封面按 (路径|mtime) 建键，文件改名/修复后旧键永不复用，
+     *  不设上限会长期增长到数百 MB（cacheDir 系统不主动清）。 */
+    private const val MAX_CACHE_BYTES = 50L * 1024 * 1024
+    /** 负缓存条目上限：避免失败 URL 无限累积 */
+    private const val MAX_NEGATIVE = 500
+    @Volatile private var lastTrimAt = 0L
+
     fun init(context: android.content.Context) {
         dir = java.io.File(context.cacheDir, "covers").apply { mkdirs() }
     }
@@ -40,11 +47,34 @@ object CoverCache {
     /** 原子写缓存文件（temp + rename，避免 WebView 读到半截文件） */
     fun writeCache(key: String, bytes: ByteArray): java.io.File? {
         val f = cacheFile(key) ?: return null
+        trimIfNeeded()
         return try {
             val tmp = java.io.File(f.parentFile, f.name + ".tmp")
             tmp.writeBytes(bytes)
             if (tmp.renameTo(f) || f.exists()) f else null
         } catch (_: Exception) { null }
+    }
+
+    /** 超过上限时按最后修改时间淘汰最旧的一半（最多每 5 分钟检查一次） */
+    private fun trimIfNeeded() {
+        val now = System.currentTimeMillis()
+        if (now - lastTrimAt < 5 * 60 * 1000L) return
+        lastTrimAt = now
+        val d = dir ?: return
+        try {
+            val files = d.listFiles()?.filter { it.isFile } ?: return
+            var total = files.sumOf { it.length() }
+            if (total <= MAX_CACHE_BYTES) return
+            files.sortedBy { it.lastModified() }.forEach { f ->
+                if (total <= MAX_CACHE_BYTES) return@forEach
+                total -= f.length()
+                f.delete()
+            }
+            if (negative.size > MAX_NEGATIVE) {
+                negative.entries.sortedBy { it.value }.take(negative.size - MAX_NEGATIVE)
+                    .forEach { negative.remove(it.key) }
+            }
+        } catch (_: Exception) {}
     }
 
     /** 异步下载并缓存网络图片；完成回调 onDone(File?)；并发去重 + 失败负缓存 */

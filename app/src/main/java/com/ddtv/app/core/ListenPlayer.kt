@@ -202,6 +202,9 @@ object ListenPlayer {
         seq++  // 使所有在途操作失效
         releasePlayer()
         currentRoomId = 0L
+        // 重置重连计数：否则用户手动停止再开始（或连续失败后恢复）时，
+        // 计数仍停在 2，首次网络抖动就直接放弃，无法自愈。
+        reconnectCount = 0
     }
 
     /** 播放/暂停切换(前端控制器点击)；统一主线程调度 */

@@ -169,18 +169,22 @@ object LiveRecorder {
      * 且"自动转封装 MP4"设置开启、非录制中、无对应 mp4 的，后台静默加入修复队列。
      */
     fun remuxPendingFlvs() {
-        try {
-            if (!RoomManager.settings.remuxAfterLive) return
-            val flvs = RoomManager.outputDir.walkTopDown()
-                .filter { it.isFile && it.extension.equals("flv", true) && !isFileBeingRecorded(it.absolutePath) }
-                .toList()
-            var pending = 0
-            flvs.forEach { f ->
-                val mp4 = File(f.absolutePath.removeSuffix(".flv") + ".mp4")
-                if (!mp4.exists() || mp4.length() == 0L) { RepairTaskManager.submit(f.absolutePath, "remux"); pending++ }
-            }
-            if (pending > 0) Logger.i("Recorder", "启动补转: $pending 个未转 mp4 的 FLV 已加入修复队列")
-        } catch (_: Exception) {}
+        // walkTopDown 会遍历整个录制目录（长期使用可达数千文件），且每项都要抢 running 锁；
+        // 原实现直接在 MainActivity.onCreate 主线程执行 → 冷启动 ANR。统一丢到后台。
+        Thread({
+            try {
+                if (!RoomManager.settings.remuxAfterLive) return@Thread
+                val flvs = RoomManager.outputDir.walkTopDown()
+                    .filter { it.isFile && it.extension.equals("flv", true) && !isFileBeingRecorded(it.absolutePath) }
+                    .toList()
+                var pending = 0
+                flvs.forEach { f ->
+                    val mp4 = File(f.absolutePath.removeSuffix(".flv") + ".mp4")
+                    if (!mp4.exists() || mp4.length() == 0L) { RepairTaskManager.submit(f.absolutePath, "remux"); pending++ }
+                }
+                if (pending > 0) Logger.i("Recorder", "启动补转: $pending 个未转 mp4 的 FLV 已加入修复队列")
+            } catch (_: Exception) {}
+        }, "RemuxPending").apply { isDaemon = true; start() }
     }
 
     fun start(card: RoomCard): Boolean {
@@ -641,7 +645,8 @@ object LiveRecorder {
         if (m4a != null) {
             val idx = card.files.indexOf(file)
             if (idx >= 0) card.files[idx] = m4a
-            card.recFile = m4a
+            // 段已定稿，m4a 不是"正在写入"的文件；置空避免 isFileBeingRecorded 误伤修复/删除
+            card.recFile = ""
             return m4a
         }
         // 提取失败：无效小文件（<256KB）直接清理，大文件保留待人工修复

@@ -45,6 +45,12 @@ object RepairTaskManager {
     private val workerRunning = AtomicBoolean(false)
     private val idSeq = AtomicLong(1)
 
+    /** 单任务最长处理时间：超时强制终止，防止回调丢失让 worker 永久空转拖死整条队列。 */
+    private const val TASK_TIMEOUT_MS = 6 * 3600 * 1000L
+
+    /** 任务列表上限，超出自动淘汰已完成的旧记录 */
+    private const val MAX_TASKS = 200
+
     /** 状态变化监听（bridge 注册，推送 JS） */
     @Volatile var listener: (() -> Unit)? = null
 
@@ -81,6 +87,18 @@ object RepairTaskManager {
 
     /** 提交任务，返回任务对象 */
     fun submit(input: String, mode: String): Task {
+        // 去重：同一文件同一模式已在队列/运行中则不重复提交。
+        // 三个提交源（启动补转/UI/批量扫描）会并发提交同一文件，重复条目会让
+        // worker 串行跑两次 FFmpeg，第二次用 -y 覆盖正在写的产物。
+        tasks.find { it.input == input && it.mode == mode && (it.state == "pending" || it.state == "running") }
+            ?.let { return it }
+        // 上限保护：任务列表无界增长会让 notifyChanged 每次 O(n) 拷贝并推给 JS
+        if (tasks.size > MAX_TASKS) {
+            val removable = tasks.filter { it.state == "done" || it.state == "failed" || it.state == "cancelled" }
+                .sortedBy { it.finishTime }
+            var need = tasks.size - MAX_TASKS
+            for (r in removable) { if (need <= 0) break; tasks.remove(r); need-- }
+        }
         val t = Task(id = idSeq.getAndIncrement(), input = input, mode = mode)
         tasks.add(0, t)
         queue.offer(t)
@@ -207,8 +225,19 @@ object RepairTaskManager {
                         notifyChanged()
                     }
                     // 等待该任务结束（回调置 running 状态为终态）：轮询
+                    // 加超时兜底：回调若因 FFmpegKit 内部异常丢失，这里不能永转，否则整条队列停摆。
+                    val waitStart = System.currentTimeMillis()
                     while (t.state == "running") {
                         try { Thread.sleep(300) } catch (_: InterruptedException) { break }
+                        if (System.currentTimeMillis() - waitStart > TASK_TIMEOUT_MS) {
+                            Logger.e("RepairQueue", "任务#${t.id} 超时(${TASK_TIMEOUT_MS / 3600000}h)，强制终止")
+                            FFmpegRepair.cancelAsync(t.id)
+                            t.state = "failed"
+                            t.error = "处理超时，已强制终止"
+                            t.finishTime = System.currentTimeMillis()
+                            notifyChanged()
+                            break
+                        }
                     }
                     if (queue.isEmpty()) {
                         // 队列空但可能刚有提交（竞态）：短暂等待后再退出

@@ -22,9 +22,26 @@ import java.io.File
  */
 class DDTVBridge(private val context: Context, private val webView: WebView) {
 
+    /**
+     * 录制文件路径归属校验：只允许操作录制目录内的文件。
+     * 桥方法接收的 path 来自 JS，必须视为不可信输入——否则 delete/rename 可作用于
+     * shared_prefs 下的 xml 等任意文件（篡改 prefs 即可改全部配置）。
+     */
+    private fun isRecordPath(path: String): Boolean {
+        return try {
+            val root = RoomManager.outputDir.canonicalPath
+            val f = File(path).canonicalFile
+            f.path == root || f.path.startsWith(root + File.separator)
+        } catch (_: Exception) { false }
+    }
+
     init {
         // 修复任务状态变化 → 推 JS 任务列表
         com.ddtv.app.core.RepairTaskManager.listener = { pushRepairTasks() }
+        // 原生侧 toast → JS（用户可见的失败反馈，避免只剩日志）
+        com.ddtv.app.core.RoomManager.toastListener = { msg, level ->
+            pushToJs(JSONObject().apply { put("type", "toast"); put("msg", msg); put("level", level) })
+        }
         // 在线听直播状态变化 → 推 JS 更新按钮/提示(进程内播放器,不依赖 Service)
         com.ddtv.app.core.ListenPlayer.init(context)
         com.ddtv.app.core.ListenPlayer.listener = { roomId, p, label ->
@@ -191,14 +208,13 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
 
     @JavascriptInterface
     fun addRoom(input: String): String {
+        // 必须异步：addRoom 内部要串行打 2~3 次网络请求（room_init/uid→roomId），
+        // 在 JS 线程同步执行会让整个 WebView 冻结数十秒，且长时间占用 RoomManager.lock。
         return try {
-            when (RoomManager.addRoom(input)) {
-                1 -> """{"code":1,"msg":"添加成功"}"""
-                0 -> """{"code":0,"msg":"房间已存在"}"""
-                else -> """{"code":-1,"msg":"无法解析房间号/短号/UID"}"""
-            }
+            val r = RoomManager.addRoomAsync(input)
+            JSONObject().apply { put("code", r.first); put("msg", r.second) }.toString()
         } catch (e: Exception) {
-            """{"code":-1,"msg":"${e.message}"}"""
+            JSONObject().apply { put("code", -1); put("msg", e.message ?: "添加失败") }.toString()
         }
     }
 
@@ -436,6 +452,9 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
         return JSONObject().apply {
             put("pollInterval", s.pollInterval)
             put("quality", s.defaultQuality)
+            put("autoRecord", s.autoRecordDefault)
+            put("saveCover", s.saveCover)
+            put("minFileSizeMB", s.minFileSizeMB)
             put("splitByTitle", s.splitByTitle)
             put("splitSeconds", s.splitSeconds)
             put("splitSizeMB", s.splitSizeMB)
@@ -446,6 +465,8 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             put("blockBarrage", s.blockBarrage)
             put("fileNameFormat", s.fileNameFormat)
             put("repairDeleteSource", s.repairDeleteSource)
+            put("recordMode", s.recordMode)
+            put("flvAppendOnReconnect", s.flvAppendOnReconnect)
             put("debugServer", s.debugServer)
             put("keepScreenOn", s.keepScreenOn)
             put("keepAliveJob", s.keepAliveJob)
@@ -473,6 +494,10 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             RoomManager.settings.apply {
                 pollInterval = o.optInt("pollInterval", pollInterval)
                 defaultQuality = o.optInt("quality", defaultQuality)
+                // 前端键名 autoRecord 对应 AppSettings.autoRecordDefault（历史命名差异）
+                autoRecordDefault = o.optBoolean("autoRecord", autoRecordDefault)
+                saveCover = o.optBoolean("saveCover", saveCover)
+                minFileSizeMB = o.optLong("minFileSizeMB", minFileSizeMB).let { if (it < 0) 0 else it }
                 splitByTitle = o.optBoolean("splitByTitle", splitByTitle)
                 splitSeconds = o.optLong("splitSeconds", splitSeconds)
                 splitSizeMB = o.optLong("splitSizeMB", splitSizeMB)
@@ -522,7 +547,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     fun setDebugServer(on: Boolean): String {
         RoomManager.settings.debugServer = on
         RoomManager.saveSettings()
-        if (on) com.ddtv.app.core.DebugServer.start() else com.ddtv.app.core.DebugServer.stop()
+        if (on) com.ddtv.app.core.DebugServer.start(allowLan = true) else com.ddtv.app.core.DebugServer.stop()
         return """{"code":1,"msg":"${if (on) "调试服务器已开启: " + com.ddtv.app.core.DebugServer.accessUrl() else "调试服务器已关闭"}"}"""
     }
 
@@ -676,6 +701,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
 
     @JavascriptInterface
     fun deleteRecordFile(path: String): String {
+        if (!isRecordPath(path)) return """{"code":-1,"msg":"非法路径"}"""
         return try {
             val f = java.io.File(path)
             if (f.exists() && f.delete()) """{"code":1,"msg":"已删除"}""" else """{"code":0,"msg":"删除失败"}"""
@@ -687,6 +713,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     /** 重命名录制文件（不含扩展名；同步改名同名的 mp4/_repaired 变体） */
     @JavascriptInterface
     fun renameFile(path: String, newName: String): String {
+        if (!isRecordPath(path)) return """{"code":-1,"msg":"非法路径"}"""
         return try {
             val f = java.io.File(path)
             if (!f.exists()) return """{"code":-1,"msg":"文件不存在"}"""
@@ -778,7 +805,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             val arr = JSONArray(indices)
             val idxs = (0 until arr.length()).map { arr.getInt(it) }.sortedDescending()
             if (idxs.isEmpty()) return """{"code":-1,"msg":"未选择记录"}"""
-            idxs.forEach { RoomManager.deleteHistory(it) }
+            RoomManager.deleteHistories(idxs)
             """{"code":1,"msg":"已删除 ${idxs.size} 条"}"""
         } catch (e: Exception) {
             """{"code":-1,"msg":"${e.message}"}"""
@@ -801,6 +828,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
      */
     @JavascriptInterface
     fun repairFile(path: String, mode: String): String {
+        if (!isRecordPath(path)) return """{"code":-1,"msg":"非法路径"}"""
         return try {
             val f = java.io.File(path)
             if (!f.exists()) return """{"code":-1,"msg":"文件不存在"}"""
@@ -854,6 +882,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     /** 分享文件（修复结果等） */
     @JavascriptInterface
     fun shareFile(path: String): String {
+        if (!isRecordPath(path)) return """{"code":-1,"msg":"非法路径"}"""
         return try {
             val f = java.io.File(path)
             if (!f.exists()) return """{"code":-1,"msg":"文件不存在"}"""
@@ -875,6 +904,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     /** 播放录制文件：自动选可播变体（已转码 > 已修复 > 转封装 mp4）；FLV/拼接 fMP4 先修复再播 */
     @JavascriptInterface
     fun playFile(path: String): String {
+        if (!isRecordPath(path)) return """{"code":-1,"msg":"非法路径"}"""
         return try {
             val f = java.io.File(path)
             if (!f.exists()) return """{"code":-1,"msg":"文件不存在"}"""
@@ -1010,7 +1040,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
                 MainActivity.filePickCallback = null
                 if (path != null) {
                     pushLog(0, "info", "已选择文件: ${path.substringAfterLast('/')}")
-                    pushToJs("""{"type":"file_picked","path":"${path.replace("\\", "\\\\").replace("\"", "\\\"")}"}""")
+                    pushToJs(JSONObject().apply { put("type", "file_picked"); put("path", path) })
                 } else {
                     pushLog(0, "info", "已取消选择")
                 }
@@ -1142,8 +1172,15 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     @JavascriptInterface
     fun setOutputDir(path: String): String {
         val err = RoomManager.setOutputDir(path.trim())
-        return if (err == null) """{"code":1,"msg":"录制目录已保存"}"""
-        else """{"code":-1,"msg":"$err"}"""
+        if (err == null) {
+            // 前端有 output_dir_changed 分支（此前无任何推送点，属死代码）：补上以便其他视图同步
+            pushToJs(JSONObject().apply {
+                put("type", "output_dir_changed")
+                put("path", RoomManager.outputDir.absolutePath)
+            })
+            return JSONObject().apply { put("code", 1); put("msg", "录制目录已保存") }.toString()
+        }
+        return JSONObject().apply { put("code", -1); put("msg", err) }.toString()
     }
 
     /** 请求存储权限（Android 11+ 跳「所有文件访问」设置页，更早版本弹运行时权限） */
@@ -1297,6 +1334,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     /** 为录像文件生成同名 .srt 字幕（关联同目录弹幕 json，工具页用） */
     @JavascriptInterface
     fun exportDanmakuSrt(path: String, format: String?): String {
+        if (!isRecordPath(path)) return """{"code":-1,"msg":"非法路径"}"""
         return try {
             com.ddtv.app.core.DanmakuExport.exportForVideo(path, format)
         } catch (e: Exception) {
@@ -1307,24 +1345,37 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     /** 扫描录制目录下所有 FLV，ffmpeg 校验损坏的自动加入修复队列（工具页"自动修复"用） */
     @JavascriptInterface
     fun scanAndRepairFlv(): String {
-        return try {
-            val dir = com.ddtv.app.core.RoomManager.outputDir
-            val flvs = ArrayList<java.io.File>()
-            dir.walkTopDown()
-                .filter { it.isFile && it.extension.equals("flv", true) && !com.ddtv.app.core.LiveRecorder.isFileBeingRecorded(it.absolutePath) }
-                .forEach { flvs.add(it) }
-            var broken = 0
-            val toRepair = ArrayList<String>()
-            flvs.forEach { f ->
-                if (!com.ddtv.app.core.FFmpegRepair.isPlayable(f.absolutePath)) { broken++; toRepair.add(f.absolutePath) }
+        // isPlayable 内部是同步 FFmpegKit.execute（整片解码），逐个跑会冻结 JS 线程数分钟。
+        // 改为后台任务，进度经日志/修复任务事件回推，立即返回"已开始"。
+        if (scanning) return """{"code":0,"msg":"已在扫描中，请稍候"}"""
+        scanning = true
+        Thread({
+            try {
+                val dir = com.ddtv.app.core.RoomManager.outputDir
+                val flvs = ArrayList<java.io.File>()
+                dir.walkTopDown()
+                    .filter { it.isFile && it.extension.equals("flv", true) && !com.ddtv.app.core.LiveRecorder.isFileBeingRecorded(it.absolutePath) }
+                    .forEach { flvs.add(it) }
+                var broken = 0
+                val toRepair = ArrayList<String>()
+                flvs.forEachIndexed { i, f ->
+                    if (!com.ddtv.app.core.FFmpegRepair.isPlayable(f.absolutePath)) { broken++; toRepair.add(f.absolutePath) }
+                    if (i % 20 == 0) com.ddtv.app.core.Logger.i("Bridge", "扫描进度 ${i + 1}/${flvs.size}")
+                }
+                toRepair.forEach { com.ddtv.app.core.RepairTaskManager.submit(it, "remux") }
+                val msg = "扫描完成：共 ${flvs.size} 个 FLV，损坏 $broken 个，已加入修复队列"
+                com.ddtv.app.core.Logger.i("Bridge", msg)
+                com.ddtv.app.core.RoomManager.pushToast(msg, "info")
+            } catch (e: Exception) {
+                com.ddtv.app.core.RoomManager.pushToast("扫描失败: ${e.message}", "err")
+            } finally {
+                scanning = false
             }
-            toRepair.forEach { com.ddtv.app.core.RepairTaskManager.submit(it, "remux") }
-            com.ddtv.app.core.Logger.i("Bridge", "扫描 FLV ${flvs.size} 个，损坏 ${broken} 个，已加入修复队列")
-            """{"code":1,"msg":"扫描到 ${flvs.size} 个 FLV，损坏 ${broken} 个，已加入修复队列","total":${flvs.size},"broken":$broken}"""
-        } catch (e: Exception) {
-            """{"code":-1,"msg":"扫描失败: ${e.message}"}"""
-        }
+        }, "ScanFlv").apply { isDaemon = true; start() }
+        return """{"code":1,"msg":"已开始后台扫描，完成后会提示"}"""
     }
+
+    @Volatile private var scanning = false
 
     /** JS 侧调试日志统一写入运行日志（统一入口，不再散落在页面 DOM） */
     @JavascriptInterface
@@ -1668,17 +1719,25 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     // ============ 原生 → JS 推送 ============
 
     fun pushToJs(payload: String) {
+        // payload 作为 JS 源码执行：手工拼 JSON 若含换行/U+2028/U+2029 会变成语法错误
+        //（事件静默丢失），也能构造注入。统一兜底转义；调用方优先用 JSONObject 重载。
+        val safe = payload
+            .replace(String(Character.toChars(0x2028)), "\\u2028")
+            .replace(String(Character.toChars(0x2029)), "\\u2029")
         webView.post {
             mainThreadTick = System.currentTimeMillis()
             try {
                 webView.evaluateJavascript(
-                    "window.onNativeEvent && window.onNativeEvent($payload)", null
+                    "window.onNativeEvent && window.onNativeEvent($safe)", null
                 )
             } catch (e: Exception) {
                 Logger.w("Bridge", "JS推送失败: ${e.message}")
             }
         }
     }
+
+    /** 推事件给 JS：JSONObject 重载，从 API 层杜绝手工拼 JSON（含未转义的换行/引号）。 */
+    fun pushToJs(event: JSONObject) = pushToJs(event.toString())
 
     fun pushRoomsChanged() = pushToJs("""{"type":"rooms_changed"}""")
     fun pushRoomUpdate(roomId: Long) = pushToJs("""{"type":"room_update","roomId":$roomId}""")

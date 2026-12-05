@@ -194,5 +194,18 @@ class CrashHandler private constructor(private val context: Context) : Thread.Un
 
         crashFile.writeText(sw.toString(), Charsets.UTF_8)
         android.util.Log.e("CrashHandler", "崩溃日志已保存: ${crashFile.absolutePath}")
+        pruneOldCrashes(logDir)
+    }
+
+    /** 崩溃日志清理：保留 7 天内、且最多 20 个（重复崩溃会持续堆积，长期占用存储） */
+    private fun pruneOldCrashes(logDir: File) {
+        try {
+            val cutoff = System.currentTimeMillis() - 7L * 24 * 3600 * 1000
+            val files = logDir.listFiles { f -> f.name.startsWith("crash_") && f.name.endsWith(".txt") }
+                ?.sortedByDescending { it.lastModified() } ?: return
+            files.forEachIndexed { i, f ->
+                if (i >= 20 || f.lastModified() < cutoff) f.delete()
+            }
+        } catch (_: Exception) {}
     }
 }

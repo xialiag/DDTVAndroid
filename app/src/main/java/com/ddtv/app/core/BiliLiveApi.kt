@@ -483,7 +483,7 @@ object BiliLiveApi {
             val url = signUrl(
                 "$LIVE_DOMAIN/xlive/web-room/v1/index/getDanmuInfo?id=$roomId&type=0&web_location=444.8"
             )
-            val fp = ensureFingerprintCookie().replace(Regex("buvid3=[^;]*"), "buvid3=${freshBuvid()}")
+            val fp = ensureFingerprintCookie().replace(Regex("buvid3=[^;]*"), "buvid3=${stableBuvid()}")
             val body = Http.get(url, extraCookie = fp, referer = LIVE_WEB_DOMAIN)
             val obj = JSONObject(body)
             if (obj.optInt("code") != 0) {
@@ -566,6 +566,19 @@ object BiliLiveApi {
     fun freshBuvid(): String {
         val ts = (System.currentTimeMillis() / 1000).toString().takeLast(5)
         return java.util.UUID.randomUUID().toString().uppercase() + ts + "infoc"
+    }
+
+    // 会话内固定 buvid3：原实现每次 getDanmuInfo 都换新 buvid，同一账号短期内
+    // 反复出现多个"新设备"指纹会被 B 站风控判定异常（弹幕连接返回 -352）。
+    @Volatile private var sessionBuvid: String? = null
+
+    /** 取会话内固定的 buvid3（无则生成一次并复用）；换账号时调用 resetSessionBuvid() */
+    fun stableBuvid(): String = sessionBuvid ?: synchronized(this) {
+        sessionBuvid ?: freshBuvid().also { sessionBuvid = it }
+    }
+
+    fun resetSessionBuvid() {
+        synchronized(this) { sessionBuvid = null }
     }
 
     // ============ 账号/登录（移植 ByQRCode.cs，cookie 提取参照 BBDown BBDownLoginUtil） ============
@@ -726,7 +739,7 @@ object BiliLiveApi {
                 if (cookie.isEmpty()) {
                     Logger.w("Api", "qrcode/poll 登录成功但未提取到任何 cookie（data.url=$crossDomainUrl）")
                 } else {
-                    Logger.i("Api", "qrcode/poll 登录成功，提取 cookie: ${cookie.take(80)}...")
+                    Logger.i("Api", "qrcode/poll 登录成功，已提取 cookie（字段: ${cookie.split(';').mapNotNull { it.substringBefore('=').trim().ifEmpty { null } }.joinToString(",")}）")
                 }
             } else {
                 Logger.d("Api", "qrcode/poll 状态 code=$code msg=$msg")
@@ -936,7 +949,13 @@ object BiliLiveApi {
             }
         }
         pool.shutdown()
-        try { pool.awaitTermination(30, java.util.concurrent.TimeUnit.SECONDS) } catch (_: InterruptedException) {}
+        try {
+            // 超时未结束必须 shutdownNow：否则旧账号的关注请求会在后台继续跑（耗电 + 风控）
+            if (!pool.awaitTermination(30, java.util.concurrent.TimeUnit.SECONDS)) pool.shutdownNow()
+        } catch (_: InterruptedException) {
+            pool.shutdownNow()
+            Thread.currentThread().interrupt()
+        }
         Logger.i("Api", "获取全部关注 ${all.size} 人")
         // x/relation/tag 的 live 状态是缓存值（常滞后为 0），用实时接口批量刷新
         return refreshLiveStatus(all.sortedBy { it.mid })
@@ -976,7 +995,13 @@ object BiliLiveApi {
             }
         }
         pool.shutdown()
-        try { pool.awaitTermination(30, java.util.concurrent.TimeUnit.SECONDS) } catch (_: InterruptedException) {}
+        try {
+            // 超时未结束必须 shutdownNow：否则旧账号的关注请求会在后台继续跑（耗电 + 风控）
+            if (!pool.awaitTermination(30, java.util.concurrent.TimeUnit.SECONDS)) pool.shutdownNow()
+        } catch (_: InterruptedException) {
+            pool.shutdownNow()
+            Thread.currentThread().interrupt()
+        }
         return users.map { result[it.mid] ?: it }
     }
 

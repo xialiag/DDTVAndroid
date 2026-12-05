@@ -107,6 +107,8 @@ object WatchHeartbeat {
                 log("房间 $roomId 心跳E请求失败（连续第${failures}次）")
                 if (failures >= 3) { failCooldown[roomId] = System.currentTimeMillis(); return }
                 Thread.sleep(10000)
+                // 等待期间用户可能已关闭小心心：必须复查，否则会在关闭后又发一份上报
+                if (session.stopFlag.get()) return
                 secret = sendE(idJson, deviceJson, anchorUid, csrf)
                 if (secret == null) return
             }
@@ -211,8 +213,8 @@ object WatchHeartbeat {
                     "\"buvid\":\"$buvid\",\"uuid\":\"$uuid\",\"ets\":${prev.timestamp},\"time\":${prev.interval},\"ts\":$ts}"
             val s = HmacChain.compute(signBody, prev.secretKey, prev.rule)
             val devM = deviceJson.replace(Regex("(\"[^\"]{0,8})[^\"]*(\")"), "$1..$2")
-            Logger.d("Heartbeat", "X诊断 signBody=$signBody")
-            Logger.d("Heartbeat", "X诊断摘要 device=$devM csrf=${if (csrf.isEmpty()) "空" else csrf.take(2) + ".."} rule=${prev.rule.joinToString(",")} key=${prev.secretKey.take(4)}.. ets=${prev.timestamp} intv=${prev.interval} s=${s.take(10)}..")
+            // 不打印 signBody/secretKey：日志会落盘并可被调试服务器导出，签名材料等同凭据
+            Logger.d("Heartbeat", "X诊断 device=$devM csrf=${if (csrf.isEmpty()) "空" else "已设置"} rule=${prev.rule.joinToString(",")} ets=${prev.timestamp} intv=${prev.interval}")
             val form = linkedMapOf<String, String>(
                 "id" to idJson,
                 "device" to deviceJson,
@@ -252,10 +254,16 @@ object WatchHeartbeat {
             val rule = IntArray(ruleArr?.length() ?: 0) { ruleArr!!.optInt(it) }
             Logger.d("Heartbeat", "E/X诊断: key=${d.optString("secret_key", "").take(6)}.. rule=${rule.joinToString(",")} ts=${d.optLong("timestamp", 0)} interval=${d.optInt("heartbeat_interval", 0)}")
             val interval = d.optInt("heartbeat_interval", 60).let { if (it <= 0) 60 else it }
+            val key = d.optString("secret_key", "")
+            // 空密钥会让 HmacChain.compute 抛异常，导致每轮心跳都失败（且日志刷屏）
+            if (key.isEmpty()) {
+                Logger.w("Heartbeat", "secret_key 为空，心跳无法签名")
+                return null
+            }
             Secret(
                 timestamp = d.optLong("timestamp", 0),
                 interval = interval,
-                secretKey = d.optString("secret_key", ""),
+                secretKey = key,
                 rule = rule,
             )
         } catch (e: Exception) {

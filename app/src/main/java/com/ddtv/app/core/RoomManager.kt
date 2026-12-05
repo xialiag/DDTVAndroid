@@ -86,11 +86,22 @@ object RoomManager {
     fun init(context: Context) {
         prefs = context.getSharedPreferences("ddtv_settings", Context.MODE_PRIVATE)
         appContext = context.applicationContext
-        // 优先恢复用户选择的录制目录，无效则回退应用私有目录
+        // 优先恢复用户选择的录制目录，无效则回退应用私有目录。
+        // 回退必须留痕：「配置说 A、实际写 B」的静默漂移会让用户以为设置页的路径生效了。
         val saved = prefs.getString("output_dir", "") ?: ""
-        outputDir = if (saved.isNotEmpty()) java.io.File(saved).takeIf { it.isDirectory || it.mkdirs() }
-            ?: java.io.File(context.getExternalFilesDir(null), "DDTV").apply { mkdirs() }
-        else java.io.File(context.getExternalFilesDir(null), "DDTV").apply { mkdirs() }
+        val fallback = java.io.File(context.getExternalFilesDir(null), "DDTV").apply { mkdirs() }
+        outputDir = if (saved.isNotEmpty()) {
+            val want = java.io.File(saved)
+            want.takeIf { it.isDirectory || it.mkdirs() } ?: run {
+                val hasManage = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R ||
+                    android.os.Environment.isExternalStorageManager()
+                Logger.w("Room", if (hasManage)
+                    "录制目录不可用，已回退私有目录: $saved -> ${fallback.absolutePath}"
+                else
+                    "录制目录无写入权限（需「所有文件访问」），已回退私有目录: $saved -> ${fallback.absolutePath}")
+                fallback
+            }
+        } else fallback
         loadSettings()
         loadRooms()
         // 启动清理：迁移上次会话遗留的占位目录（名字已持久化的房间），避免 Room<id> 目录堆积
@@ -134,29 +145,50 @@ object RoomManager {
     fun getLiveStatus(roomId: Long): Int = rooms[roomId]?.liveStatus ?: 0
 
     /**
-     * 添加房间。支持：纯数字房间号 / 短号 / UID
-     * @return 1成功 0重复 -1解析失败
+     * 异步添加房间（桥层调用，避免网络请求阻塞 WebView JS 线程）。
+     * 立即返回 (code, msg)：1=已入队受理；-1=参数非法。实际结果经 rooms_changed/toast 事件回推。
      */
+    fun addRoomAsync(input: String): Pair<Int, String> {
+        val id = input.trim()
+        if (id.isEmpty() || !id.all { it.isDigit() }) return -1 to "无法解析房间号/短号/UID"
+        val num = id.toLong()
+        Thread({
+            try {
+                when (addRoom(id)) {
+                    1 -> { notifyRoomsChanged(); Logger.i("Room", "房间添加成功: $id") }
+                    0 -> pushToast("房间已存在")
+                    else -> pushToast("无法解析房间号/短号/UID")
+                }
+            } catch (e: Exception) {
+                pushToast("添加失败: ${e.message}")
+            }
+        }, "AddRoom").apply { isDaemon = true; start() }
+        return 1 to "正在添加…"
+    }
+
+    /** 推送一条 toast 事件给 JS（UI 失败反馈；此前这类提示只进日志，用户看不到） */
+    fun pushToast(msg: String, level: String = "warn") {
+        toastListener?.invoke(msg, level)
+    }
+
+    @Volatile var toastListener: ((String, String) -> Unit)? = null
+
     fun addRoom(input: String): Int {
         val id = input.trim()
         if (!id.all { it.isDigit() }) return -1
         val num = id.toLong()
-        synchronized(lock) {
-            rooms.values.find { it.roomId == num || (it.shortId != 0L && it.shortId == num) }?.let {
-                return 0
-            }
-            val info = BiliLiveApi.roomInit(num)
-            if (info == null) {
-                // 房间号解析失败 → 尝试按 UID 解析
-                val roomIdByUid = BiliLiveApi.getRoomIdByUid(num)
-                if (roomIdByUid == null) return -1
-                val info2 = BiliLiveApi.roomInit(roomIdByUid) ?: return -1
-                return addCardFromRoomInit(info2, num)
-            }
-            return addCardFromRoomInit(info, num)
+        // 网络请求（roomInit / uid→roomId）放到锁外：原实现整段持 lock，弱网时
+        // 阻塞 removeRoom/updateRoom/批量导入等所有房间操作。
+        val already = rooms.values.find { it.roomId == num || (it.shortId != 0L && it.shortId == num) }
+        if (already != null) return 0
+        val info = BiliLiveApi.roomInit(num)
+        if (info == null) {
+            val roomIdByUid = BiliLiveApi.getRoomIdByUid(num) ?: return -1
+            val info2 = BiliLiveApi.roomInit(roomIdByUid) ?: return -1
+            return synchronized(lock) { addCardFromRoomInit(info2, num) }
         }
+        return synchronized(lock) { addCardFromRoomInit(info, num) }
     }
-
     private fun addCardFromRoomInit(info: JSONObject, inputNum: Long): Int {
         val realRoomId = Json.objLong(info, "room_id", inputNum)
         if (realRoomId == 0L) return -1
@@ -473,7 +505,7 @@ object RoomManager {
                 }
                 try { Thread.sleep(settings.pollInterval * 1000L) } catch (_: InterruptedException) { break }
             }
-        }, "RoomPoll").also { it.start() }
+        }, "RoomPoll").also { it.isDaemon = true; it.start() }
     }
 
     fun stopPolling() {
@@ -579,6 +611,21 @@ object RoomManager {
         saveHistories()
         notifyRoomsChanged()
         return true
+    }
+
+    /**
+     * 批量删除历史（一次性临界区完成，只通知一次）。
+     * 桥层原先是"取索引→逐个 deleteHistory"，而 addHistory 会把新条目插到 0，
+     * 并发下所有索引整体 +1，导致删错记录。用稳定 id 更彻底，但索引+单次锁已能修掉主要失效。
+     */
+    fun deleteHistories(indices: List<Int>) {
+        synchronized(historyItems) {
+            indices.sortedDescending().forEach { i ->
+                if (i in historyItems.indices) historyItems.removeAt(i)
+            }
+        }
+        saveHistories()
+        notifyRoomsChanged()
     }
 
     /** 历史封面缓存：name -> (缓存时间, content://URI)，60s 过期；空串=无封面也缓存，避免反复扫盘 */
@@ -810,10 +857,10 @@ object RoomManager {
         } else {
             // 屏蔽词过滤（对应原版 BarrageBlockWords，仅过滤文本弹幕）
             if (item.type == "DANMU_MSG" && isBarrageBlocked(item.content)) return
-            danmakuBuffer.getOrPut(item.roomId) { mutableListOf() }.let { buf ->
-                buf.add(item)
+            danmakuBuffer.getOrPut(item.roomId) { java.util.concurrent.ConcurrentLinkedDeque() }.let { buf ->
+                buf.addLast(item)
                 // 弹幕缓冲上限：长直播早期礼物/上舰/SC 易被逐出，提升到 2000 保内容完整
-                while (buf.size > 2000) buf.removeAt(0)
+                while (buf.size > 2000) buf.pollFirst()
             }
             appendLiveDanmaku(item)  // 实时流水:每条立即落盘,App 被杀也不丢
             notifyDanmaku(item)
@@ -839,7 +886,8 @@ object RoomManager {
     private val danmakuStatus = java.util.concurrent.ConcurrentHashMap<Long, Pair<Boolean, String>>()
     fun getDanmakuStatus(roomId: Long): Pair<Boolean, String> = danmakuStatus[roomId] ?: (false to "未连接")
     /** 最近弹幕缓冲（供 UI 拉取） */
-    val danmakuBuffer = ConcurrentHashMap<Long, MutableList<DanmakuItem>>()
+    // 值必须是并发容器：写入在弹幕线程、读取在 JS 线程，普通 ArrayList 会 CME/AIOOBE
+    val danmakuBuffer = ConcurrentHashMap<Long, java.util.concurrent.ConcurrentLinkedDeque<DanmakuItem>>()
     /** 实时弹幕流水文件(roomId → 当天 danmu_<HH-mm-ss>.jsonl):每条弹幕/礼物即时追加,防 buffer 丢失 */
     private val liveDanmakuFiles = ConcurrentHashMap<Long, java.io.File>()
 
@@ -1006,7 +1054,13 @@ object RoomManager {
     }
 
     fun getRecentDanmaku(roomId: Long, limit: Int = 100): List<DanmakuItem> {
-        return danmakuBuffer[roomId]?.takeLast(limit) ?: emptyList()
+        val dq = danmakuBuffer[roomId] ?: return emptyList()
+        // 从尾部取 limit 条（保持时间正序）
+        val out = ArrayList<DanmakuItem>(limit)
+        val it = dq.descendingIterator()
+        while (it.hasNext() && out.size < limit) out.add(it.next())
+        out.reverse()
+        return out
     }
 
     // ============ 持久化 ============
@@ -1031,6 +1085,7 @@ object RoomManager {
             blockBarrage = prefs.getString("block_barrage", "") ?: "",
             fileNameFormat = prefs.getString("file_name_format", "") ?: "",
             repairDeleteSource = prefs.getBoolean("repair_delete_source", true),
+            flvAppendOnReconnect = prefs.getBoolean("flv_append_on_reconnect", true),
             debugServer = prefs.getBoolean("debug_server", false),
             keepScreenOn = prefs.getBoolean("keep_screen_on", false),
             keepAliveJob = prefs.getBoolean("keep_alive_job", true),
@@ -1049,6 +1104,7 @@ object RoomManager {
         )
     }
 
+    @Synchronized
     fun saveSettings() {
         prefs.edit()
             .putInt("poll_interval", settings.pollInterval)
@@ -1067,6 +1123,7 @@ object RoomManager {
             .putString("block_barrage", settings.blockBarrage)
             .putString("file_name_format", settings.fileNameFormat)
             .putBoolean("repair_delete_source", settings.repairDeleteSource)
+            .putBoolean("flv_append_on_reconnect", settings.flvAppendOnReconnect)
             .putBoolean("debug_server", settings.debugServer)
             .putBoolean("keep_screen_on", settings.keepScreenOn)
             .putBoolean("keep_alive_job", settings.keepAliveJob)
@@ -1096,6 +1153,7 @@ object RoomManager {
         // 弹幕默认值变化不影响已加房间（只影响新建房间）
     }
 
+    @Synchronized
     fun saveRooms() {
         try {
             val arr = JSONArray()

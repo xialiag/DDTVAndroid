@@ -1560,10 +1560,6 @@ function updateHeartBadges(s) {
   else if(!logged){ b.textContent='未登录'; b.className='sw-badge warn'; }
   else { b.textContent=liveRooms>0?('挂机中 '+liveRooms):'等待开播'; b.className='sw-badge on'; }
 }
-function pickOutputDir() {
-  try { AndroidBridge.pickOutputDir(); } catch(e){ toast('无法打开目录选择器: '+e,'err'); }
-}
-
 function exitApp() {
   showModal({ title:'完全退出', msg:'将停止录制、听直播、监控与后台保活，之后不会自动拉起。\n确定退出吗？',
     okText:'退出', onOk:()=>{ try { AndroidBridge.exitApp(); } catch(e){} } });
@@ -1906,6 +1902,8 @@ function onNativeEvent(evt) {
     case 'qrcode': renderQrcode(evt); break;
     case 'files_changed': loadFiles(); if(state.view==='tools') renderToolsPanel(); else if(state.view==='files'){ updateFileListPageSilent(); renderSidebar(); } break;
     case 'file_picked': if(state.view==='tools') onFilePicked(evt.path); break;
+    // 原生侧关键失败反馈（开始录制失败/文件损坏等），此前只进日志用户看不到
+    case 'toast': toast(evt.msg||'', evt.level==='err'?'err':evt.level==='info'?'ok':'warn'); break;
     case 'follow_groups':
       // 异步分组加载完成；只刷新分组标签，不整页重渲染（避免重复触发 loadFollowUsers 与递归风险）
       {

@@ -26,10 +26,34 @@ import java.util.Locale
 object DebugServer {
     const val PORT = 19864
     private const val POLL_HOLD_MS = 15_000L
+    /** 并发连接上限：每连接一个线程，无上限会被局域网脚本轻易打爆线程池 */
+    private const val MAX_CONNECTIONS = 8
+    /** SSE 单连接最长存活时间：客户端异常消失时靠它兜底退出 */
+    private const val SSE_MAX_MS = 10 * 60 * 1000L
 
     @Volatile private var server: ServerSocket? = null
     @Volatile private var running = false
+    @Volatile private var activeConns = 0
+    @Volatile private var allowLan = false
     private val lock = Any()
+
+    /**
+     * 访问令牌：启动时随机生成，仅打印在日志里。
+     * 无鉴权时，同 WiFi 任意设备可读 /logs?export=1 拿到含 Cookie 的运行日志。
+     */
+    @Volatile var token: String = ""
+
+    private fun genToken(): String {
+        val chars = "abcdefghijkmnpqrstuvwxyz23456789"
+        return (1..12).map { chars[(Math.random() * chars.length).toInt()] }.joinToString("")
+    }
+
+    /** 校验请求是否携带正确令牌（?token=xxx 或 X-Debug-Token 头）；局域网访问强制要求 */
+    private fun authorized(query: String, headers: List<String>): Boolean {
+        if (token.isEmpty()) return true
+        if (query.contains("token=$token")) return true
+        return headers.any { it.startsWith("X-Debug-Token:", ignoreCase = true) && it.substringAfter(':').trim() == token }
+    }
 
     /** 缓存本机局域网 IP（监听前探测一次，供日志/面板/设置卡片显示） */
     @Volatile private var localAddr: String = ""
@@ -70,23 +94,39 @@ object DebugServer {
     /** 给 UI/日志用的可访问基址（有局域网 IP 用 IP，否则回退 127.0.0.1） */
     fun accessUrl(): String = "http://" + (localIp().ifEmpty { "127.0.0.1" }) + ":$PORT/"
 
-    fun start() {
+    fun start(allowLan: Boolean = false) {
         synchronized(lock) {
             if (running) return
             running = true
+            this.allowLan = allowLan
+            token = genToken()
             Thread({
                 try {
                     // SO_REUSEADDR：缓解上次进程被杀后端口 TIME_WAIT 残留导致的 EADDRINUSE
                     val ss = ServerSocket()
                     ss.reuseAddress = true
-                    ss.bind(java.net.InetSocketAddress(PORT), 8)
+                    // 默认只监听回环：局域网暴露意味着同 WiFi 任意设备可读运行日志（含凭据）。
+                    // 需要跨设备调试时由调用方显式传 allowLan=true。
+                    val bindAddr = if (allowLan) null else java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), PORT)
+                    ss.bind(bindAddr ?: java.net.InetSocketAddress(PORT), 8)
                     server = ss
                     // 提前探测局域网 IP，启动日志直接给出可访问地址，免去手动查手机 IP
                     val url = accessUrl()
-                    Logger.i("Debug", "调试服务器已启动: 端口 $PORT（本机浏览器 $url ；同一WiFi电脑/助手访问同上）")
+                    val scope = if (allowLan) "同一WiFi电脑/助手访问 $url" else "仅本机可访问(如需局域网访问请在设置页开启)"
+                    Logger.i("Debug", "调试服务器已启动: 端口 $PORT（$scope ；访问令牌 token=$token）")
                     while (running) {
                         val sock = server?.accept() ?: break
-                        Thread({ handle(sock) }, "DebugConn").apply { isDaemon = true; start() }
+                        if (activeConns >= MAX_CONNECTIONS) {
+                            try { sock.close() } catch (_: Exception) {}
+                            continue
+                        }
+                        activeConns++
+                        Thread({
+                            try { handle(sock) } finally {
+                                activeConns--
+                                try { sock.close() } catch (_: Exception) {}
+                            }
+                        }, "DebugConn").apply { isDaemon = true; start() }
                     }
                 } catch (e: Exception) {
                     // 主动 stop() 会 close ServerSocket 使 accept 抛 SocketException,属正常关闭
@@ -108,11 +148,23 @@ object DebugServer {
     private fun handle(sock: java.net.Socket) {
         try {
             sock.soTimeout = 30_000
-            val line = sock.getInputStream().bufferedReader(Charsets.UTF_8).readLine() ?: return
+            val reader = sock.getInputStream().bufferedReader(Charsets.UTF_8)
+            val line = reader.readLine() ?: return
             val parts = line.split(" ")
             val path = parts.getOrNull(1) ?: "/"
             val query = path.substringAfter('?', "")
             val route = path.substringBefore('?')
+            // 读取头部（最多 20 行），用于 X-Debug-Token 校验；顺带找 Origin 判断是否本机页面自身请求
+            val headers = ArrayList<String>()
+            while (headers.size < 20) {
+                val h = reader.readLine() ?: break
+                if (h.isEmpty()) break
+                headers.add(h)
+            }
+            if (!authorized(query, headers)) {
+                respond(sock, "403 需要访问令牌：在 App 日志中查看 token，或在 URL 加 ?token=xxx", "text/plain", 403)
+                return
+            }
 
             when {
                 route == "/stream" -> sseLoop(sock)
@@ -144,10 +196,11 @@ object DebugServer {
         }
     }
 
-    private fun respond(sock: java.net.Socket, body: String, ct: String) {
+    private fun respond(sock: java.net.Socket, body: String, ct: String, status: Int = 200) {
         val bytes = body.toByteArray(Charsets.UTF_8)
+        val reason = if (status == 200) "OK" else if (status == 403) "Forbidden" else "Error"
         sock.getOutputStream().use { out ->
-            out.write(("HTTP/1.1 200 OK\r\nContent-Type: $ct; charset=utf-8\r\n" +
+            out.write(("HTTP/1.1 $status $reason\r\nContent-Type: $ct; charset=utf-8\r\n" +
                 "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray(Charsets.UTF_8))
             out.write(bytes)
         }
@@ -378,7 +431,9 @@ object DebugServer {
     // ===== HTML 实时面板 =====
 
     private fun statusHtml(): String {
-        return """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+        val tk = token
+        val qs = if (tk.isEmpty()) "" else "?token=$tk"
+        return ("""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>DDTV 实时调试面板</title>
 <style>
@@ -402,7 +457,7 @@ a{color:#FB7299}
 .badge.on{background:#1f3a1f;color:#89d185}.badge.off{background:#3a1f1f;color:#f48771}
 </style></head><body>
 <h1>DDTV 实时调试面板 <span id="ver"></span></h1>
-<div class="sub">自动每 2 秒刷新 · 接口: <a href="/json">/json</a> <a href="/logs">/logs</a> <a href="/logs?after=0">/logs?after=</a> <a href="/crash">/crash</a> <a href="/room?roomId=21452505">/room</a> <a href="/stats">/stats</a> <a href="/stream">/stream(SSE)</a></div>
+<div class="sub">自动每 2 秒刷新 · 接口: <a href="__JSON__">/json</a> <a href="__LOGS__">/logs</a> <a href="__LOGS0__">/logs?after=</a> <a href="__CRASH__">/crash</a> <a href="/room?roomId=21452505">/room</a> <a href="__STATS__">/stats</a> <a href="/stream">/stream(SSE)</a></div>
 <h2>登录态</h2>
 <div class="card" id="loginCard">加载中…</div>
 <h2>录制状态</h2>
@@ -415,9 +470,12 @@ a{color:#FB7299}
 <div id="histList">加载中…</div>
 <h2>实时日志 <span id="logState" class="badge off">连接中</span></h2>
 <div class="log" id="logBox"></div>
-<div style="margin-top:8px"><button class="btn" onclick="clearLogs()">清空日志</button> <a class="btn" href="/logs?export=1">下载日志</a></div>
+<div style="margin-top:8px"><button class="btn" onclick="clearLogs()">清空日志</button> <a class="btn" href="__LOGEXPORT__">下载日志</a></div>
 <script>
 let logSeq = 0, logBox, first = true;
+// 访问令牌由服务端注入：所有请求都必须带 token，否则 403
+const TK = '${'\$'}TOKEN_PLACEHOLDER';
+function q(p){ return p + (p.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TK); }
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function stateHtml(s){
   const acc = a => a&&a.logged ? '<span class="ok">'+esc(a.uname)+' (UID '+a.uid+')</span>' : '<span class="off">未登录</span>';
@@ -442,10 +500,10 @@ function stateHtml(s){
   }).join('');
 }
 function fmtSize(b){if(!b)return'0 B';const u=['B','KB','MB','GB','TB'];let i=0;while(b>=1024&&i<4){b/=1024;i++;}return b.toFixed(i?1:0)+' '+u[i];}
-async function pollState(){ try{ const s=await (await fetch('/json')).json(); stateHtml(s); }catch(e){} }
+async function pollState(){ try{ const s=await (await fetch(q('/json'))).json(); stateHtml(s); }catch(e){} }
 async function pollCrash(){
   try{
-    const arr=await (await fetch('/crash')).json();
+    const arr=await (await fetch(q('/crash'))).json();
     const cnt=document.getElementById('crashCount');
     if(cnt){ cnt.textContent=arr.length?'共 '+arr.length+' 条':''; cnt.className='badge'+(arr.length?' on':' off'); }
     const box=document.getElementById('crashList'); if(!box) return;
@@ -460,12 +518,12 @@ async function pollCrash(){
   }catch(e){}
 }
 async function delCrash(name){
-  const r=await (await fetch('/crash?delete='+encodeURIComponent(name))).json();
+  const r=await (await fetch(q('/crash?delete='+encodeURIComponent(name)))).json();
   pollCrash();
 }
 async function pollHist(){
   try{
-    const arr=await (await fetch('/logs?list=1')).json();
+    const arr=await (await fetch(q('/logs?list=1'))).json();
     const cnt=document.getElementById('histCount');
     if(cnt){ cnt.textContent=arr.length?'共 '+arr.length+' 个':''; cnt.className='badge'+(arr.length?' on':' off'); }
     const box=document.getElementById('histList'); if(!box) return;
@@ -480,17 +538,17 @@ async function pollHist(){
   }catch(e){}
 }
 async function delHist(name){
-  const r=await (await fetch('/logs?delete='+encodeURIComponent(name))).json();
+  const r=await (await fetch(q('/logs?delete='+encodeURIComponent(name)))).json();
   pollHist();
 }
 async function clearLogs(){
-  await fetch('/logs?clear=1');
+  await fetch(q('/logs?clear=1'));
   document.getElementById('logBox').innerHTML='';
   logSeq=0;
 }
 async function pollLogs(){
   try{
-    const arr=await (await fetch('/logs?after='+logSeq)).json();
+    const arr=await (await fetch(q('/logs?after='+logSeq))).json();
     if(arr.length){ logSeq=arr[arr.length-1].seq; const box=document.getElementById('logBox');
       arr.forEach(l=>{ const d=new Date(l.time), ts=('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2)+':'+('0'+d.getSeconds()).slice(-2);
         const div=document.createElement('div'); div.className=l.level;
@@ -504,6 +562,13 @@ async function pollLogs(){
 setInterval(pollState, 2000); setInterval(pollLogs, 2000); setInterval(pollCrash, 5000); setInterval(pollHist, 5000);
 pollState(); pollLogs(); pollCrash();
 </script>
-</body></html>"""
+</body></html>""")
+            .replace("__JSON__", "/json$qs")
+            .replace("__LOGS0__", "/logs?after=0&token=$tk")
+            .replace("__LOGS__", "/logs$qs")
+            .replace("__LOGEXPORT__", "/logs?export=1&token=$tk")
+            .replace("__CRASH__", "/crash$qs")
+            .replace("__STATS__", "/stats$qs")
+            .replace("${'$'}TOKEN_PLACEHOLDER", tk)
     }
 }

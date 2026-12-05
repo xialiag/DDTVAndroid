@@ -20,7 +20,7 @@ object FFmpegRepair {
     @Volatile var lastError: String = ""
 
     /** 任务系统的活动 FFmpeg 会话（taskId → session，供取消） */
-    private val activeSessions = java.util.concurrent.ConcurrentHashMap<Long, com.arthenica.ffmpegkit.FFmpegSession>()
+    private val activeSessions = java.util.concurrent.ConcurrentHashMap<String, com.arthenica.ffmpegkit.FFmpegSession>()
 
     /** 构造修复命令（任务系统与同步版共用）
      * 注意：ffmpeg-kit-full（非 GPL 构建）不含 libx264，转码只能用内置编码器 mpeg4（Android 播放器兼容）。
@@ -76,10 +76,19 @@ object FFmpegRepair {
         if (!File(input).exists()) { onDone(null, "文件不存在"); return }
         // 目标已存在则跳过（幂等）
         if (target.exists() && target.length() > 0) { onDone(output, ""); return }
+        // 与同步 repair 共用同一去重集合：三个提交源（启动补转/UI/批量扫描）可能对同一文件重复入队，
+        // worker 串行执行但 repairAsync 不阻塞，不去重会让两个 FFmpeg 用 -y 并发写同一个 mp4。
+        if (!active.add(output)) {
+            Logger.i("Repair", "[$mode] 该文件正在处理中，跳过 (任务#$taskId): $output")
+            onDone(null, "该文件正在修复中")
+            return
+        }
         Logger.i("Repair", "开始[$mode] (任务#$taskId): $input")
         val cmd = buildCommand(input, mode, output)
+        val sessionKey = "$taskId:$mode"
         val session = FFmpegKit.executeAsync(cmd, { s ->
-            activeSessions.remove(taskId)
+            activeSessions.remove(sessionKey)
+            active.remove(output)
             val rc = s?.returnCode?.value ?: -1
             if (rc == 0 && target.exists() && target.length() > 0) {
                 Logger.i("Repair", "[$mode] 完成 (任务#$taskId): $output")
@@ -92,12 +101,21 @@ object FFmpegRepair {
                 onDone(null, err)
             }
         })
-        activeSessions[taskId] = session
+        // executeAsync 在命令解析失败等场景返回 null，此时回调永不触发：
+        // 直接放行会让 worker 的 while(state=="running") 永久空转、整条修复队列停摆。
+        if (session == null) {
+            active.remove(output)
+            Logger.w("Repair", "[$mode] FFmpeg 会话创建失败 (任务#$taskId)")
+            onDone(null, "FFmpeg 会话创建失败")
+            return
+        }
+        activeSessions[sessionKey] = session
     }
 
-    /** 取消指定任务（进行中） */
+    /** 取消指定任务（进行中）。会话键为 "taskId:mode"，一个任务可能先后有 repair/transcode 两个会话。 */
     fun cancelAsync(taskId: Long) {
-        activeSessions.remove(taskId)?.cancel()
+        val keys = activeSessions.keys.filter { it.startsWith("$taskId:") }
+        keys.forEach { k -> activeSessions.remove(k)?.cancel() }
     }
 
     /**

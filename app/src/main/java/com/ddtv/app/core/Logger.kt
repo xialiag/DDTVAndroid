@@ -47,8 +47,14 @@ object Logger {
     /** 日志文件目录（外部私有目录，无需存储权限） */
     fun logDir(): File? = appContext?.getExternalFilesDir(null)?.let { File(it, "logs") }
 
+    /** 单条日志最大字符数（保留尾部，避免超大输出占满内存与磁盘） */
+    private const val MAX_MSG_LEN = 4000
+
     private fun push(roomId: Long, level: String, msg: String) {
-        val line = LogLine(roomId, level, msg, System.currentTimeMillis(), seqGen.incrementAndGet())
+        // 单条消息上限：日志队列 500 条，若每条可达数十 MB（如整段 FFmpeg 输出/JSON），
+        // 内存会被瞬间吃满；截断不影响排查（关键错误总在末尾，保留尾部）。
+        val safeMsg = if (msg.length > MAX_MSG_LEN) "…(已截断 ${msg.length - MAX_MSG_LEN} 字)…" + msg.takeLast(MAX_MSG_LEN) else msg
+        val line = LogLine(roomId, level, safeMsg, System.currentTimeMillis(), seqGen.incrementAndGet())
         buffer.add(line)
         while (buffer.size > MAX_BUFFER) buffer.poll()
         listener?.onLog(line)

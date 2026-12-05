@@ -142,7 +142,13 @@ class DanmakuClient(private val card: RoomCard) {
             // connectBlocking 在连接建立(onOpen)后即返回，必须在此保持连接直到关闭，
             // 否则 connectLoop 会每 3 秒新建连接，旧连接堆积直到各自超时被断（日志表现为反复重连）
             // 30s 连接超时：TCP 黑洞/握手挂起时不会无限阻塞（否则无日志且永不重试）
+            // 必须先登记到字段：stop() 只关 ws 时，正在 connectBlocking 的局部 client
+            // 无人引用，stop 后仍会建连成功并继续跑心跳（用户看到"关了又连上"）。
+            ws = client
+            if (stopped) { client.closeBlocking(); return }
             if (client.connectBlocking(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                // 连接成功后若期间已被 stop，立即关闭，避免残留会话
+                if (stopped) { client.closeBlocking(); return }
                 while (!stopped && !client.isClosed()) {
                     try { Thread.sleep(500) } catch (_: InterruptedException) { break }
                 }
