@@ -151,7 +151,6 @@ object RoomManager {
     fun addRoomAsync(input: String): Pair<Int, String> {
         val id = input.trim()
         if (id.isEmpty() || !id.all { it.isDigit() }) return -1 to "无法解析房间号/短号/UID"
-        val num = id.toLong()
         Thread({
             try {
                 when (addRoom(id)) {

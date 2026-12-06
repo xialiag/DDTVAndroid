@@ -13,38 +13,6 @@ object FFmpegRemux {
     @Volatile var listener: ((roomId: Long, file: String, ok: Boolean, msg: String) -> Unit)? = null
 
     /**
-     * 转封装文件（flv → mp4），成功返回 mp4 路径，失败返回 null
-     */
-    fun remux(input: String, roomId: Long = 0): String? {
-        val f = File(input)
-        if (!f.exists()) return null
-        if (!input.endsWith(".flv")) return null
-        val output = input.removeSuffix(".flv") + ".mp4"
-        if (File(output).exists()) return output
-        Logger.i("Remux", "开始转封装: $input")
-        try {
-            val cmd = "-y -i \"$input\" -c copy -movflags +faststart \"$output\""
-            val session = FFmpegKit.execute(cmd)
-            val returnCode = session?.returnCode?.value ?: -1
-            if (returnCode == 0 && File(output).exists() && File(output).length() > 0) {
-                Logger.i("Remux", "转封装完成: $output")
-                // 成功后删除 flv 原文件
-                try { f.delete() } catch (_: Exception) {}
-                return output
-            } else {
-                val log = session?.allLogsAsString ?: ""
-                val err = com.ddtv.app.core.FFmpegRepair.errorOf(log).ifBlank { "FFmpeg 返回 $returnCode" }
-                Logger.w("Remux", "转封装失败 rc=$returnCode: $err")
-                try { File(output).delete() } catch (_: Exception) {}
-                return null
-            }
-        } catch (e: Exception) {
-            Logger.w("Remux", "转封装异常: ${e.message}")
-            return null
-        }
-    }
-
-    /**
      * 仅提取音频轨（仅录音频模式用）：输出 m4a，嵌入元数据（标题/主播/日期）与封面（同目录 *_cover.jpg）。
      * 中断/损坏文件自动降级修复：完整提取 → 容错 copy(ignore_err) → AAC 重编码，任一级成功即输出。
      * 成功返回 m4a 路径并删除原文件，失败返回 null（保留原文件）。
@@ -59,7 +27,7 @@ object FFmpegRemux {
             val cover = File(input.substringBeforeLast('.') + "_cover.jpg")
             // 精确封面不存在时，兜底用同目录任意封面（封面去重后段名可能对不上）
             val coverForCmd: File? = if (cover.exists()) cover else {
-                cover.parentFile?.listFiles { f -> f.name.endsWith("_cover.jpg") }?.firstOrNull()
+                cover.parentFile?.listFiles { c -> c.name.endsWith("_cover.jpg") }?.firstOrNull()
             }
             val day = if (date.isNotBlank()) date
                 else SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA).format(java.util.Date(f.lastModified()))

@@ -899,12 +899,6 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
         else """{"code":-1,"msg":"运行中/排队中不能删除"}"""
     }
 
-    @JavascriptInterface
-    fun clearRepairTasks(): String {
-        val n = com.ddtv.app.core.RepairTaskManager.clearFinished()
-        return """{"code":1,"msg":"已清理 $n 条记录"}"""
-    }
-
     private fun pushRepairTasks() {
         val arr = JSONArray()
         com.ddtv.app.core.RepairTaskManager.list().forEach { arr.put(it.toJson()) }
@@ -1064,7 +1058,8 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     @JavascriptInterface
     fun pickFile(mimeType: String) {
         try {
-            val activity = context as? android.app.Activity ?: run {
+            // 仅做类型校验：SAF 启动依赖 Activity 上下文
+            if (context !is android.app.Activity) {
                 pushLog(0, "warn", "文件选择不可用")
                 return
             }
@@ -1415,19 +1410,6 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
         com.ddtv.app.core.Logger.i(0, "[JS] ${msg.take(300)}")
     }
 
-    @JavascriptInterface
-    fun getDebugLogs(): String {
-        val arr = JSONArray()
-        com.ddtv.app.core.Logger.recent(100).forEach { l ->
-            arr.put(JSONObject().apply {
-                put("time", l.time)
-                put("level", l.level)
-                put("msg", l.msg)
-            })
-        }
-        return arr.toString()
-    }
-
     // ============ 日志保存/管理（BBDownAndroid 同款） ============
 
     /** 清空内存日志（文件日志保留） */
@@ -1598,25 +1580,6 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
                 pushToJs("""{"type":"follow_groups","groups":[]}""")
             }
         }, "FollowGroups").apply { isDaemon = true; start() }
-    }
-
-    @JavascriptInterface
-    fun getFollowList(tagid: Long, page: Int): String {
-        val uid = com.ddtv.app.core.AccountManager.account?.uid ?: return "[]"
-        val arr = JSONArray()
-        // tagid = -1 表示全部关注（合并全部分组，自动翻页）；单分组也用实时接口刷新直播状态
-        val list = if (tagid == -1L) BiliLiveApi.getFollowAll(uid)
-            else BiliLiveApi.refreshLiveStatus(BiliLiveApi.getFollowList(uid, tagid, page))
-        list.forEach { u ->
-            arr.put(JSONObject().apply {
-                put("mid", u.mid)
-                put("uname", u.uname)
-                put("face", u.face)
-                put("liveStatus", u.liveStatus)
-                put("roomId", u.roomId)
-            })
-        }
-        return arr.toString()
     }
 
     /**

@@ -164,9 +164,9 @@ object LiveRecorder {
         lastBackfillAt = now
         Thread({
             try {
-                RoomManager.getRooms().filter { it.effectiveAudioOnly }.forEach { card ->
+                RoomManager.getRooms().filter { it.effectiveAudioOnly }.forEach cardLoop@{ card ->
                     val dir = File(RoomManager.outputDir, sanitize(card.dirName()))
-                    if (!dir.isDirectory) return@forEach
+                    if (!dir.isDirectory) return@cardLoop
                     dir.walkTopDown().forEach { f ->
                         if (!f.isFile) return@forEach
                         val n = f.name
@@ -267,7 +267,6 @@ object LiveRecorder {
     private fun recordLoop(task: RecTask) {
         val card = task.card
         val roomId = card.roomId
-        val maxRetries = 3
         // 备线切换轮转计数：每次取流后换下一条 CDN 线路（对应原版"备线切换"）
         var lineRound = 0
 
@@ -455,7 +454,6 @@ object LiveRecorder {
                     card.name = d.uploader
                     if (card.title.isBlank()) card.title = d.title
                     if (card.cover.isBlank()) card.cover = d.cover
-                    name = d.uploader.trim()
                 }
             } catch (_: Exception) {}
         }
@@ -547,7 +545,7 @@ object LiveRecorder {
     }
 
     /** 收尾检查：无效小文件直接删除（连 FLV 头都不完整，必然无法播放）；过小文件按阈值删除 */
-    private fun finalizeSegment(card: RoomCard, file: String, bytes: Long): Boolean {
+    private fun finalizeSegment(card: RoomCard, file: String): Boolean {
         val f = File(file)
         if (!f.exists()) return false
         // 硬下限：小于 1KB 不可能是有效录制（FLV 头 9 字节 + 至少一个 tag），403/断流空文件在此清理
@@ -677,7 +675,7 @@ object LiveRecorder {
      * 文件已被外部删除时清理 card.files 记录，不留幽灵条目。
      * @return 是否有产物留下（供调用方判断是否触发结束事件）
      */
-    private fun finishSegment(card: RoomCard, file: String, bytes: Long): Boolean {
+    private fun finishSegment(card: RoomCard, file: String): Boolean {
         // 段一旦进入收尾，句柄必然已关闭；解除"打开中"标记，允许后续目录迁移
         markSegmentClosed(card.roomId)
         if (!File(file).exists()) {
@@ -686,7 +684,7 @@ object LiveRecorder {
             return false
         }
         if (file.endsWith(".flv")) fixFlvTail(File(file))
-        if (!finalizeSegment(card, file, bytes)) return false
+        if (!finalizeSegment(card, file)) return false
         val finalized = afterSegmentFinalized(card, file)
         if (finalized.isNotEmpty()) {
             markHadProduct(card.roomId)
@@ -794,7 +792,7 @@ object LiveRecorder {
                             if (shouldCut(card, segStartLiveTime, segStartTitle, stopWatch.elapsedSec(), bytesForThisSegment)) {
                                 // 切分：当前文件收尾（按时长/大小/标题分割始终切新文件，同原版）
                                 stopWatch.stop()
-                                finishSegment(card, file, bytesForThisSegment)
+                                finishSegment(card, file)
                                 return "cut"
                             }
                             val read = try {
@@ -815,8 +813,6 @@ object LiveRecorder {
                             // retry_exhausted（换线也不重置），表现为"直播还在却不再录制"。
                             if (task.retryCount != 0) task.retryCount = 0
                             stopWatch.add(read)
-                            // 边录边播：有本地收听(在线听直播)时把同块数据推给本地流代理，不再单独 B 站取流
-                            if (LiveStreamProxy.isActive(roomId)) LiveStreamProxy.push(roomId, buf, 0, read)
                             card.recSize += read
                             card.recSpeed = stopWatch.speed()
                             notifyProgress(roomId, card.recSize, card.recSpeed)
@@ -832,51 +828,51 @@ object LiveRecorder {
 
             if (task.cancel.get()) {
                 stopWatch.stop()
-                finishSegment(card, file, bytesForThisSegment)
+                finishSegment(card, file)
                 return "stopped"
             }
             if (!broken) {
                 // 正常退出（无断流无 cancel）：外层只会在 cancel 时走到，防御性收尾
                 stopWatch.stop()
-                finishSegment(card, file, bytesForThisSegment)
+                finishSegment(card, file)
                 return "stopped"
             }
             // HTTP 4xx（常见 403 防盗链/地址过期）：重试同一条线路没有意义，立即收尾让外层换备线
             if (httpCode in 400..499) {
                 stopWatch.stop()
-                finishSegment(card, file, bytesForThisSegment)
+                finishSegment(card, file)
                 return "retry_exhausted"
             }
             // 断流/连接异常：按真实直播状态决定去向
             if (RoomManager.getLiveStatus(roomId) == 0) {
                 stopWatch.stop()
-                finishSegment(card, file, bytesForThisSegment)
+                finishSegment(card, file)
                 return "live_ended"
             }
             task.retryCount++
             if (task.retryCount >= maxRetries) {
                 stopWatch.stop()
-                finishSegment(card, file, bytesForThisSegment)
+                finishSegment(card, file)
                 return "retry_exhausted"
             }
             val delayMs = (Math.pow(2.0, task.retryCount.toDouble()) * 1000).toInt()
             Logger.i("Recorder", "[${card.name}] [FLV] 流意外中断，${delayMs}ms后第${task.retryCount}次重试")
             if (!retryDelay(task, delayMs.toLong())) {
                 stopWatch.stop()
-                finishSegment(card, file, bytesForThisSegment)
+                finishSegment(card, file)
                 return "stopped"
             }
             if (!flvAppendOnReconnect) {
                 // 分段模式：断流即收尾切段，recordLoop 重新取流后开新文件
                 stopWatch.stop()
-                finishSegment(card, file, bytesForThisSegment)
+                finishSegment(card, file)
                 return "cut"
             }
             // 原版 Append：同一文件续写（append 模式天然从断点继续），继续重连
             Logger.i("Recorder", "[${card.name}] [FLV] 重连后继续写入同一文件: ${file.substringAfterLast('/')}")
         }
         stopWatch.stop()
-        finishSegment(card, file, bytesForThisSegment)
+        finishSegment(card, file)
         return "stopped"
     }
 
@@ -907,7 +903,7 @@ object LiveRecorder {
                 while (!task.cancel.get()) {
                     if (shouldCut(card, segStartLiveTime, segStartTitle, stopWatch.elapsedSec(), bytesForThisSegment)) {
                         stopWatch.stop()
-                        if (finalizeSegment(card, file, bytesForThisSegment)) notifySegmentEnd(roomId, afterSegmentFinalized(card, file))
+                        if (finalizeSegment(card, file)) notifySegmentEnd(roomId, afterSegmentFinalized(card, file))
                         return "cut"
                     }
                     // 拉取 m3u8（PCDN 线路走 App 指纹：无 Referer + App UA）
@@ -920,7 +916,7 @@ object LiveRecorder {
                         consecutiveFailures++
                         if (consecutiveFailures >= 5) {
                             Logger.w("Recorder", "[${card.name}] [HLS] 连续失败 ${consecutiveFailures} 次，收尾换备线")
-                            finishSegment(card, file, bytesForThisSegment)
+                            finishSegment(card, file)
                             return "retry_exhausted"
                         }
                         Thread.sleep(1000)
@@ -993,7 +989,7 @@ object LiveRecorder {
                                 consecutiveFailures++
                                 if (consecutiveFailures >= 5) {
                                     Logger.w("Recorder", "[${card.name}] [HLS] 连续失败 ${consecutiveFailures} 次（可能 403/线路异常），收尾换备线")
-                                    finishSegment(card, file, bytesForThisSegment)
+                                    finishSegment(card, file)
                                     return "retry_exhausted"
                                 }
                                 Thread.sleep(500)
@@ -1011,7 +1007,7 @@ object LiveRecorder {
                             return null
                         }
                         stopWatch.stop()
-                        if (finalizeSegment(card, file, bytesForThisSegment)) notifySegmentEnd(roomId, afterSegmentFinalized(card, file))
+                        if (finalizeSegment(card, file)) notifySegmentEnd(roomId, afterSegmentFinalized(card, file))
                         return "cut"  // 下播由外层 live_status 判定；这里切段让外层重新取流
                     }
                     if (!downloadedAny) {
@@ -1027,7 +1023,7 @@ object LiveRecorder {
         }
 
         // 收尾（含仅录音频时的 m4a 提取；文件被外部删除则清理记录，不留幽灵条目）
-        finishSegment(card, file, bytesForThisSegment)
+        finishSegment(card, file)
         if (task.cancel.get()) return "stopped"
         // 异常/断流后按真实直播状态分流：仍开播则换新文件继续录，不能一律当"直播已结束"
         // （否则文件被修复/删除等异常打断后，录制会永久中断且轮询不会自动重启）

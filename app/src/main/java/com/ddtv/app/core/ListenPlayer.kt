@@ -53,7 +53,6 @@ object ListenPlayer {
 
     private fun doStart(roomId: Long) {
         if (appCtx == null) return
-        val ctx = appCtx ?: return
         Logger.i("Listen", "[player] start room=$roomId 录制中=${LiveRecorder.isRecordingRoom(roomId)}")
         paused = false
         if (currentRoomId == roomId && player != null) {
@@ -135,8 +134,9 @@ object ListenPlayer {
                         .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                         .setUsage(C.USAGE_MEDIA)
                         .build(), true)
+                // setDisabledTrackTypes 已弃用，改用逐类型禁用（语义等价）
                 trackSelectionParameters = TrackSelectionParameters.Builder(ctx2)
-                    .setDisabledTrackTypes(setOf(C.TRACK_TYPE_VIDEO))
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
                     .build()
                 addListener(object : Player.Listener {
                     override fun onPlaybackStateChanged(state: Int) {

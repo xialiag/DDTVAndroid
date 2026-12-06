@@ -152,15 +152,6 @@ object RepairTaskManager {
         return true
     }
 
-    /** 清空所有已结束任务记录 */
-    fun clearFinished(): Int {
-        val before = tasks.size
-        tasks.removeIf { it.state != "running" && it.state != "pending" }
-        val removed = before - tasks.size
-        if (removed > 0) notifyChanged()
-        return removed
-    }
-
     private fun ensureWorker() {
         if (!workerRunning.compareAndSet(false, true)) return
         Thread({

@@ -691,24 +691,6 @@ object BiliLiveApi {
         }
     }
 
-    /** 轮询二维码登录状态。返回 (code, message, cookie)。code: 0=登录成功(带cookie) 86090=已扫码待确认 86101=等待扫码 86038=过期 */
-    fun qrcodePoll(qrcodeKey: String): Triple<Int, String, String> {
-        return try {
-            val body = Http.get("$PASSPORT_DOMAIN/x/passport-login/web/qrcode/poll?qrcode_key=$qrcodeKey", referer = PASSPORT_DOMAIN)
-            val obj = JSONObject(body)
-            val code = obj.optInt("code", -1)
-            val msg = obj.optString("message", "")
-            val cookie = if (code == 0) {
-                // 登录成功：从 Set-Cookie 拿？Http.get 不保留头，改用 getBytes+头解析
-                ""
-            } else ""
-            Triple(code, msg, cookie)
-        } catch (e: Exception) {
-            Logger.w("Api", "qrcode/poll 异常: ${e.message}")
-            Triple(-1, e.message ?: "异常", "")
-        }
-    }
-
     /**
      * 登录轮询（BBDown 方式：cookie 从响应体 data.url 的 query 提取 + 响应头 Set-Cookie 补充）。
      * 用单次 HttpURLConnection 同时取 body 与 Set-Cookie 头——登录成功的那次响应头里一定有
