@@ -274,24 +274,11 @@ svg{display:block;flex:0 0 auto}
 .btn:focus-visible{outline:none;box-shadow:var(--ring)}
 
 /* --- 设置页(页签+卡片+分段) --- */
-.set-tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;padding:0 2px}
-.set-tab{background:transparent;border:1px solid var(--border-light);color:var(--fg-dim);
-  border-radius:var(--r-md);padding:7px 14px;font-size:var(--fs-sm);cursor:pointer}
-.set-tab.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
-.set-card{background:var(--card-bg);border:1px solid var(--border-light);border-radius:var(--r-lg);
-  padding:4px 14px 10px;margin-bottom:14px}
-.set-card-title{font-size:var(--fs-sm);font-weight:600;color:var(--fg-title);letter-spacing:.04em;
-  padding:10px 0 2px;border-bottom:1px solid var(--border);margin-bottom:2px}
-.set-panel{max-width:720px}
 .seg{display:inline-flex;gap:4px;background:var(--bg-input);border-radius:var(--r-pill);padding:3px}
 .seg-btn{border:none;background:transparent;color:var(--fg-dim);font-size:var(--fs-sm);
   padding:5px 12px;border-radius:var(--r-pill);cursor:pointer;white-space:nowrap}
 .seg-btn.on{background:var(--accent);color:#fff;font-weight:600}
 /* --- 字幕弹窗(分段控件+行) --- */
-.seg{display:inline-flex;gap:4px;background:var(--bg-input);border-radius:var(--r-pill);padding:3px}
-.seg-btn{border:none;background:transparent;color:var(--fg-dim);font-size:var(--fs-sm);
-  padding:5px 12px;border-radius:var(--r-pill);cursor:pointer;white-space:nowrap}
-.seg-btn.on{background:var(--accent);color:#fff;font-weight:600}
 .sub-card{max-width:400px}
 .sub-row{display:flex;align-items:center;justify-content:space-between;gap:10px;
   padding:9px 0;border-bottom:1px solid var(--border)}
@@ -598,9 +585,6 @@ input::placeholder{color:var(--fg-dim);opacity:.9}
 .loading-pulse .spin{display:inline-block;animation:spin 1s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 .lp-tip{font-size:var(--fs-xs);margin-top:10px;display:block;color:#71757f}
-.login-switch-hint{text-align:center;padding:16px 0 2px;font-size:var(--fs-sm);color:var(--fg-dim)}
-.login-switch-link{color:var(--accent-ink);cursor:pointer;font-weight:500}
-.login-switch-link:hover{text-decoration:underline}
 .auth-manage-list{display:flex;flex-direction:column;gap:8px;margin-top:4px}
 .auth-manage-item{display:flex;align-items:center;gap:12px;padding:14px 16px;
   background:var(--card-bg);border:1px solid var(--card-border);border-radius:var(--r-lg);
@@ -681,7 +665,6 @@ input::placeholder{color:var(--fg-dim);opacity:.9}
 .task-item .voice-tag{display:inline-flex;align-items:center;margin-left:6px;padding:1px 6px;border-radius:8px;
   font-size:var(--fs-micro);font-weight:700;color:#fff;background:rgba(251,114,153,.85);vertical-align:middle;flex:0 0 auto}
 /* 右键菜单禁用项（语音房音频说明） */
-.ctx-menu .ctx-disabled{color:var(--fg-dim);cursor:default}
 /* 无封面 fallback：卡片底色 + 边框，文字用前景色，内容垂直居中 */
 .task-item:not(.has-cover){background:var(--task-nc-bg);border:1px solid var(--card-border)}
 .task-item:not(.has-cover):hover{border-color:var(--border-light)}
@@ -720,7 +703,6 @@ input::placeholder{color:var(--fg-dim);opacity:.9}
 .vc-item .vc-badge{margin-left:auto;padding:1px 6px;border-radius:var(--r-sm);font-size:var(--fs-micro);
   font-weight:600;color:var(--accent);background:var(--bg-active);border:1px solid var(--border-light)}
 /* 修复中：文件卡片不可选 */
-.vc-item.vc-disabled{opacity:.55;pointer-events:none}
 /* 修复任务列表 */
 .repair-tasks{display:flex;flex-direction:column;gap:8px;margin-top:6px}
 .rt-item{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;background:var(--card-bg);
@@ -739,8 +721,6 @@ input::placeholder{color:var(--fg-dim);opacity:.9}
 .st-failed .rt-status{color:var(--danger-fg)}
 .st-cancelled .rt-status{color:var(--fg-dim)}
 .rt-actions{display:flex;gap:6px}
-.vc-item .vc-duration{position:absolute;right:5px;bottom:5px;font-size:var(--fs-micro);color:#fff;
-  background:rgba(0,0,0,.72);padding:1px 5px;border-radius:var(--r-sm);font-family:var(--mono)}
 .vc-item .vc-body{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;justify-content:center;gap:4px}
 .vc-item .vc-title{font-size:var(--fs-md);font-weight:500;color:var(--fg-bright);line-height:1.35;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

@@ -187,7 +187,8 @@ object Logger {
         push(0, "error", "[$tag] ${sw.toString().trim()}")
     }
 
-    fun recent(limit: Int = 200): List<LogLine> = buffer.toList().takeLast(limit)
+    // limit 来自 JS/DebugServer，负数会让 takeLast 抛 IllegalArgumentException
+    fun recent(limit: Int = 200): List<LogLine> = buffer.toList().takeLast(limit.coerceIn(0, 1000))
 
     /** 当前最大序号（增量拉取水位） */
     fun maxSeq(): Long = seqGen.get()

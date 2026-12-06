@@ -172,6 +172,9 @@ class LiveService : Service() {
 
     override fun onDestroy() {
         running = false
+        // 服务被系统停止（非用户退出）时录制线程会失去保活、裸跑至 LMK；
+        // 显式收尾：cancel + disconnect + 重置运行态（有产物的会落历史）
+        try { com.ddtv.app.core.LiveRecorder.stopAll() } catch (_: Exception) {}
         checkThread?.interrupt()
         checkThread = null
         loginCheckThread?.interrupt()

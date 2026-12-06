@@ -395,8 +395,26 @@ object DebugServer {
             "\"face\":\"${esc(acc.face)}\",\"level\":${acc.level}}"
     }
 
-    private fun esc(s: String): String =
-        s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "")
+    /**
+     * JSON 字符串转义：必须覆盖全部 C0 控制字符（制表符等）。
+     * 若只处理反斜杠、双引号、换行、回车，含制表符的标题/错误信息会让 /json 输出
+     * 非法 JSON（严格解析器报 Invalid control character），面板停在"加载中…"。
+     */
+    private fun esc(s: String): String {
+        val sb = StringBuilder(s.length + 16)
+        for (ch in s) {
+            when {
+                ch == '\\' -> sb.append("\\\\")
+                ch == '"' -> sb.append("\\\"")
+                ch == '\n' -> sb.append("\\n")
+                ch == '\r' -> sb.append("\\r")
+                ch == '\t' -> sb.append("\\t")
+                ch.code < 0x20 -> sb.append(String.format("\\u%04x", ch.code))
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
 
     // ===== HTML 实时面板 =====
 

@@ -321,7 +321,25 @@ function showHistoryMenu(h, idx, isMonitored, x, y) {
     else if (act === 'add') { try { AndroidBridge.addRoom(String(h.roomId)); toast('已加入监控'); } catch(e){ toast('添加失败: '+e,'err'); } }
     else if (act === 'del') {
       showModal({ title:'删除记录', msg:'确认删除这条录制历史吗？\n只删除记录，不影响已录制的文件。',
-        okText:'删除', onOk:()=>{ const r=JSON.parse(AndroidBridge.deleteHistory(idx)); toast(r.msg||'已删除', r.code<0?'err':'ok'); loadHistory(); renderHistoryPanel(); } });
+        okText:'删除', onOk:()=>{
+          // 不能用闭包里的 idx：菜单打开期间若有新录制结束，addHistory 会插到 0，
+          // 所有下标整体 +1，按下标删除会删掉相邻的另一条记录（用户无感丢失）。
+          // 改按 (name,time) 反查当前下标；同名同秒时用"已用下标"去重，避免重复下标多删。
+          let target = idx;
+          try {
+            const cur = JSON.parse(AndroidBridge.getHistories());
+            const used = new Set();
+            let k = -1;
+            for (let i = 0; i < cur.length; i++) {
+              if (used.has(i)) continue;
+              if (cur[i].name === h.name && cur[i].time === h.time) { k = i; used.add(i); break; }
+            }
+            if (k >= 0) target = k;
+          } catch (e) {}
+          const r = JSON.parse(AndroidBridge.deleteHistory(target));
+          toast(r.msg||'已删除', r.code<0?'err':'ok');
+          loadHistory(); renderHistoryPanel();
+        } });
     }
   });
   m.classList.remove('hidden');
@@ -443,7 +461,9 @@ function buildFileListHtml() {
   const groups = {}; list.forEach(f => (groups[f.uploader] = groups[f.uploader]||[]).push(f));
   return Object.entries(groups).map(([name,fs]) =>
     `<div class="group-label">${esc(name)} (${fs.length})</div>`+
-    fs.sort((a,b)=>b.mtime-a.mtime).map(fileCardHtml).join('')
+    // slice() 副本：原地排序会改到 state.filesBest 里被复用的元素数组，
+    // 且 filesSignature 依赖顺序 → 无谓全量重建
+    fs.slice().sort((a,b)=>b.mtime-a.mtime).map(fileCardHtml).join('')
   ).join('');
 }
 function bindFileList(container) {
@@ -842,13 +862,29 @@ function loadFollowGroups() {
   try { AndroidBridge.loadFollowGroups(); } catch(e){ state.followGroups = state.followGroups || []; }
 }
 let _followReqSeq = 0;  // 关注异步加载请求序号（防乱序覆盖）
-function loadFollowUsers() {
+let _followAppliedSeq = 0;  // 已应用的最大响应序号（只丢弃更旧的响应，不丢唯一有效响应）
+let _followLoading = false;
+let _followTimer = null;    // 加载超时兜底（避免永久"加载中…"）
+function loadFollowUsers(tagid) {
   // 异步加载（桥在线程池执行，避免账号页 JS 线程卡顿）；收到 follows_loaded 事件后渲染
-  // 递增请求序号：丢弃过期响应（同分组快速连点/重进时的乱序竞态）
   const seq = ++_followReqSeq;
+  const tid = (tagid === undefined || tagid === null) ? (state.followGroupId ?? 0) : tagid;
+  _followLoading = true;
   const list = $('#followList');
   if (list) list.innerHTML = '<div class="sb-empty">加载中…</div>';
-  AndroidBridge.loadFollows(state.followGroupId ?? 0, seq);
+  // 超时兜底：原生侧网络慢/异常时也推送空结果，但若事件彻底丢失，
+  // 这里 4 秒后给出"重试"入口，而不是永远转圈
+  if (_followTimer) clearTimeout(_followTimer);
+  _followTimer = setTimeout(() => {
+    if (!_followLoading) return;
+    _followLoading = false;
+    const el = $('#followList');
+    if (el && el.querySelector('.sb-empty')) {
+      el.innerHTML = '<div class="sb-empty">加载超时，点击重试</div>';
+      el.onclick = () => { el.onclick = null; loadFollowUsers(); };
+    }
+  }, 4000);
+  AndroidBridge.loadFollows(tid, seq);
 }
 /** 渲染分组标签（账号页，第一项固定为「全部」） */
 function renderFollowGroups() {
@@ -929,9 +965,14 @@ function updateFileListPageSilent() {
   // 内容无变化时跳过重建：避免闪烁、封面图重载、滚动抖动
   const sig = filesSignature(shown);
   if (state._filesSig === sig) return;
-  state._filesSig = sig;
+  // 保存滚动位置：全量重建（innerHTML）会把滚动条打回顶部，
+  // 录制中每 5s 就重建一次 → 用户正在浏览的列表不断被"弹回最上面"
+  const st = list.scrollTop;
   list.classList.add('no-anim');
   list.innerHTML = buildFileListHtml();
+  list.scrollTop = st;
+  // 重建成功后才记签名：若上面抛异常（脏数据），下次轮询还能重试
+  state._filesSig = sig;
   bindFileList(list);
   // 静默重建会清掉卡片上的勾选框：管理模式恢复勾选（选中集合是权威状态）
   if (state._fileManage) {
@@ -1953,12 +1994,19 @@ function onNativeEvent(evt) {
       }
       break;
     case 'follows_loaded':
-      // 丢弃过期响应（请求序号不匹配最新一次），防止乱序覆盖
-      if (evt.reqId !== _followReqSeq) break;
-      // 异步关注加载完成（tagid 匹配当前选中分组才应用，防止切分组竞态）
+      // 只丢弃"更旧"的响应，而不是"不等于最新序号就丢"：
+      // follows_loaded 是全局数据，用户来回切视图会推进 _followReqSeq，
+      // 旧实现会把唯一一条有效响应也扔掉 → 关注列表永久停在"加载中…"且无重试入口。
+      if (evt.reqId < (_followAppliedSeq || 0)) break;
+      _followAppliedSeq = evt.reqId;
+      _followLoading = false;
+      // tagid 匹配当前选中分组才应用，防止切分组时拿错分组的数据覆盖
       if (evt.tagid === (state.followGroupId ?? 0)) {
         state.followUsers = evt.users || [];
         if (state.view === 'account') renderFollowUsers();
+      } else {
+        // 分组已切换：按当前分组重新请求（旧响应作废但不阻塞 UI）
+        loadFollowUsers(state.followGroupId ?? 0);
       }
       break;
     case 'output_dir_changed':
@@ -2118,15 +2166,25 @@ function updateRoomDetail(rid) {
 }
 
 /* ========== 操作 ========== */
+// 录制/停止/刷新按钮防抖：原生侧 startRecordNow 在后台线程起录制，
+// 返回"已启动"到 running 真正置位之间有窗口，连点会重复开流并连弹多条 toast
+let _recBusyUntil = 0;
+function _recBusy() {
+  const now = Date.now();
+  if (now < _recBusyUntil) return true;
+  _recBusyUntil = now + 1500;
+  return false;
+}
 function startRec(rid) {
+  if (_recBusy()) return;
   // 未开播时按钮不再 disabled，点击给出明确提示
   const r0 = state.rooms.find(x=>x.roomId===rid);
   if (r0 && !(r0.liveStatus===1||r0.liveStatus===2)) { toast('房间未开播，无法立即录制','warn'); return; }
   const r=JSON.parse(AndroidBridge.startRecordNow(rid));
   toast(r.msg, r.code<0?'err':'ok');
 }
-function stopRec(rid) { AndroidBridge.stopRecordNow(rid); toast('已请求停止录制'); }
-function refreshRoom(rid) { AndroidBridge.refreshRoom(rid); toast('已刷新'); }
+function stopRec(rid) { if (_recBusy()) return; AndroidBridge.stopRecordNow(rid); toast('已请求停止录制'); }
+function refreshRoom(rid) { if (_recBusy()) return; AndroidBridge.refreshRoom(rid); toast('已刷新'); }
 function removeRoom(rid) {
   const r = state.rooms.find(x => x.roomId === rid);
   hideRoomMenu();  // 兜底：确认弹窗前先收起长按菜单
@@ -2268,9 +2326,13 @@ function doRoomSearch() {
   return;
 }
 function applySearchResult(evt) {
-  if (state._searchReqId && evt.reqId !== state._searchReqId) return;  // 过期响应
-  const box = state._searchBox || $('#editorBody');
-  const btn = $('#sbSearchBtn');
+  if (state._searchReqId && Number(evt.reqId) !== state._searchReqId) return;  // 过期响应
+  // _searchBox 可能已被 renderEditor/切视图替换成游离节点：必须确认它仍在文档里，
+  // 否则结果会写进不可见节点，用户看到"搜索中…"永远不结束
+  let box = state._searchBox;
+  if (!box || !box.isConnected) box = $('#roomSearchResult') || $('#editorBody');
+  state._searchBox = box;
+  const btn = $('#roomSearchBtn') || $('#sbSearchBtn');
   if (btn) btn.disabled = false;
   const items = evt.items || [];
   state._searchResults = items;

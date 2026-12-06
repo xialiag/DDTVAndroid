@@ -129,7 +129,7 @@ object WatchHeartbeat {
                 }
                 val acc = AccountManager.account ?: return
                 if (session.stopFlag.get()) break
-                val next = sendX(idJson, deviceJson, anchorUid, acc.csrf.ifEmpty { BiliLiveApi.extractCsrf(acc.cookie) }, secret!!)
+                val next = sendX(idJson, deviceJson, anchorUid, acc.csrf.ifEmpty { BiliLiveApi.extractCsrf(acc.cookie) }, secret)
                 if (next == null) {
                     failures++
                     log("房间 $roomId 心跳X请求失败（连续第${failures}次），准备重建心跳链")

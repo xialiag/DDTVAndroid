@@ -50,6 +50,17 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
         } catch (_: Exception) { false }
     }
 
+    /**
+     * 统一错误 JSON：异常 message 可能含引号/反斜杠/换行/U+2028，手工模板会产出非法 JSON，
+     * 前端 JSON.parse 抛异常后整个功能静默失败（如历史页被清空）。
+     */
+    private fun err(e: Throwable?, fallback: String = "操作失败"): String =
+        JSONObject().apply { put("code", -1); put("msg", e?.message ?: fallback) }.toString()
+
+    /** 带业务前缀的错误 JSON（如"生成字幕失败: xxx"），同样经 JSONObject 序列化 */
+    private fun errWith(e: Throwable?, prefix: String): String =
+        JSONObject().apply { put("code", -1); put("msg", "$prefix: ${e?.message ?: "未知错误"}") }.toString()
+
     init {
         // 修复任务状态变化 → 推 JS 任务列表
         com.ddtv.app.core.RepairTaskManager.listener = { pushRepairTasks() }
@@ -99,8 +110,8 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     }
 
     private fun startJsProbe() {
-        Thread({
-            while (true) {
+        jsProbeThread = Thread({
+            while (!released) {
                 try { Thread.sleep(15000) } catch (_: InterruptedException) { break }
                 try {
                     webView.post {
@@ -159,12 +170,18 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     // 心跳 runnable 排队不执行,tick 停更,stall 照常增长,判定不受影响。
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     @Volatile private var mainThreadTick = System.currentTimeMillis()
+    /** 释放标志：两个守护线程（JsProbe/MainWatchdog）在 release() 后必须退出。
+     *  原实现是 while(true) 且不保存线程句柄，Activity 每次重建就新起两条僵尸线程，
+     *  旧线程持续对已 destroy 的 WebView post()/evaluateJavascript()。 */
+    @Volatile private var released = false
+    @Volatile private var jsProbeThread: Thread? = null
+    @Volatile private var watchdogThread: Thread? = null
     @Volatile private var mainBusy = false
     @Volatile private var watchdogLogCooldown = 0L
 
     private fun startMainWatchdog() {
-        Thread({
-            while (true) {
+        watchdogThread = Thread({
+            while (!released) {
                 try { Thread.sleep(3000) } catch (_: InterruptedException) { break }
                 // 保底心跳:主线程空闲时持续刷新 tick(避免业务推送停更导致的假阳性)
                 mainHandler.post { mainThreadTick = System.currentTimeMillis() }
@@ -339,7 +356,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
                 else -> """{"code":-1,"msg":"该UP主暂无直播间"}"""
             }
         } catch (e: Exception) {
-            """{"code":-1,"msg":"${e.message}"}"""
+            err(e)
         }
     }
 
@@ -381,10 +398,10 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
                 return """{"code":1,"msg":"已用浏览器打开直播间"}"""
             } catch (e: Exception) {
                 Logger.e("Bridge", "openLiveRoom 浏览器跳转失败: ${e.message}")
-                """{"code":-1,"msg":"${e.message}"}"""
+                err(e)
             }
         } catch (e: Exception) {
-            """{"code":-1,"msg":"${e.message}"}"""
+            err(e)
         }
     }
 
@@ -524,7 +541,10 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
         return try {
             val o = JSONObject(json)
             RoomManager.settings.apply {
-                pollInterval = o.optInt("pollInterval", pollInterval)
+                // 必须限幅：负数会让 Thread.sleep 抛 IllegalArgumentException（该异常不被
+                // 轮询循环捕获）→ 轮询线程永久死亡且 running 仍为 true，再也无法重启；
+                // 超大值则让检测间隔变成"天"，表现为静默失效。
+                pollInterval = o.optInt("pollInterval", pollInterval).coerceIn(5, 3600)
                 defaultQuality = o.optInt("quality", defaultQuality)
                 // 前端键名 autoRecord 对应 AppSettings.autoRecordDefault（历史命名差异）
                 autoRecordDefault = o.optBoolean("autoRecord", autoRecordDefault)
@@ -565,7 +585,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
                 "已开启小心心，但未登录，登录后才会实际上报" else "设置已保存"
             JSONObject().put("code", 1).put("msg", warn).toString()
         } catch (e: Exception) {
-            """{"code":-1,"msg":"${e.message}"}"""
+            err(e)
         }
     }
 
@@ -734,11 +754,15 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     @JavascriptInterface
     fun deleteRecordFile(path: String): String {
         if (!isRecordPath(path)) return """{"code":-1,"msg":"非法路径"}"""
+        // 正在录制的文件不能删：删除后录制线程继续写已消失的 inode，收尾时 exists=false
+        // 走"幽灵条目"分支，整段凭空消失且历史计数归零
+        if (com.ddtv.app.core.LiveRecorder.isFileBeingRecorded(path))
+            return """{"code":-1,"msg":"该文件正在录制中，结束后才能删除"}"""
         return try {
             val f = java.io.File(path)
             if (f.exists() && f.delete()) """{"code":1,"msg":"已删除"}""" else """{"code":0,"msg":"删除失败"}"""
         } catch (e: Exception) {
-            """{"code":-1,"msg":"${e.message}"}"""
+            err(e)
         }
     }
 
@@ -746,6 +770,9 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     @JavascriptInterface
     fun renameFile(path: String, newName: String): String {
         if (!isRecordPath(path)) return """{"code":-1,"msg":"非法路径"}"""
+        // 正在录制中改名：句柄仍指向旧 inode，收尾按旧路径查找会失败 → 整段丢失
+        if (com.ddtv.app.core.LiveRecorder.isFileBeingRecorded(path))
+            return """{"code":-1,"msg":"该文件正在录制中，结束后才能重命名"}"""
         return try {
             val f = java.io.File(path)
             if (!f.exists()) return """{"code":-1,"msg":"文件不存在"}"""
@@ -771,7 +798,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
                 """{"code":1,"msg":"已重命名","path":"${newFile.absolutePath}"}"""
             } else """{"code":-1,"msg":"重命名失败"}"""
         } catch (e: Exception) {
-            """{"code":-1,"msg":"${e.message}"}"""
+            err(e)
         }
     }
 
@@ -783,7 +810,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             cm.setPrimaryClip(android.content.ClipData.newPlainText("DDTV", text))
             """{"code":1}"""
         } catch (e: Exception) {
-            """{"code":-1,"msg":"${e.message}"}"""
+            err(e)
         }
     }
 
@@ -800,7 +827,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             val t = com.ddtv.app.core.RepairTaskManager.submit(path, "remux")
             """{"code":1,"msg":"已加入任务队列","id":${t.id}}"""
         } catch (e: Exception) {
-            """{"code":-1,"msg":"${e.message}"}"""
+            err(e)
         }
     }
 
@@ -840,7 +867,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             RoomManager.deleteHistories(idxs)
             """{"code":1,"msg":"已删除 ${idxs.size} 条"}"""
         } catch (e: Exception) {
-            """{"code":-1,"msg":"${e.message}"}"""
+            err(e)
         }
     }
 
@@ -869,7 +896,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             val t = com.ddtv.app.core.RepairTaskManager.submit(path, mode)
             """{"code":1,"msg":"已加入任务队列","id":${t.id}}"""
         } catch (e: Exception) {
-            """{"code":-1,"msg":"${e.message}"}"""
+            err(e)
         }
     }
 
@@ -923,7 +950,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             context.startActivity(Intent.createChooser(intent, "分享录制文件"))
             """{"code":1,"msg":"ok"}"""
         } catch (e: Exception) {
-            """{"code":-1,"msg":"${e.message}"}"""
+            err(e)
         }
     }
 
@@ -981,7 +1008,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             """{"code":1,"msg":"正在修复"}"""
         } catch (e: Exception) {
             Logger.e("Bridge", "playFile 失败: ${e.message}")
-            """{"code":-1,"msg":"${e.message}"}"""
+            err(e)
         }
     }
 
@@ -1189,7 +1216,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             """{"code":-1,"msg":"无法跳转B站授权页面，请直接扫码"}"""
         } catch (e: Exception) {
             Logger.e("Bridge", "openAuthBrowser 顶层异常: ${e.javaClass.simpleName}: ${e.message}")
-            """{"code":-1,"msg":"${e.message}"}"""
+            err(e)
         }
     }
 
@@ -1352,7 +1379,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             context.startActivity(intent)
             """{"code":1,"msg":"已打开系统应用设置"}"""
         } catch (e: Exception) {
-            """{"code":-1,"msg":"无法打开: ${e.message}"}"""
+            errWith(e, "无法打开")
         }
     }
 
@@ -1365,7 +1392,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
         return try {
             com.ddtv.app.core.DanmakuExport.exportForVideo(path, format)
         } catch (e: Exception) {
-            """{"code":-1,"msg":"生成字幕失败: ${e.message}"}"""
+            errWith(e, "生成字幕失败")
         }
     }
 
@@ -1437,7 +1464,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             }.toString()
         } catch (e: Exception) {
             com.ddtv.app.core.Logger.e("Bridge", "保存日志失败", e)
-            """{"code":-1,"msg":"保存日志失败: ${e.message}"}"""
+            errWith(e, "保存日志失败")
         }
     }
 
@@ -1461,7 +1488,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             })
             """{"code":1,"msg":"ok"}"""
         } catch (e: Exception) {
-            """{"code":-1,"msg":"分享失败: ${e.message}"}"""
+            errWith(e, "分享失败")
         }
     }
 
@@ -1543,7 +1570,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
                 put("path", f.absolutePath)
             }.toString()
         } catch (e: Exception) {
-            """{"code":-1,"msg":"读取失败: ${e.message}"}"""
+            errWith(e, "读取失败")
         }
     }
 
@@ -1557,7 +1584,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             if (f.exists()) f.delete()
             com.ddtv.app.core.Logger.i("Bridge", "已删除历史日志: $name")
             """{"code":1,"msg":"已删除"}"""
-        } catch (e: Exception) { """{"code":-1,"msg":"删除失败: ${e.message}"}""" }
+        } catch (e: Exception) { errWith(e, "删除失败") }
     }
 
     // ============ 关注列表 ============
@@ -1642,7 +1669,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             }, "ImportFollow").start()
             """{"code":1,"msg":"导入中…"}"""
         } catch (e: Exception) {
-            """{"code":-1,"msg":"${e.message}"}"""
+            err(e)
         }
     }
 
@@ -1741,6 +1768,10 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
      * 单例仍存活 → 每次事件都 pushToJs 到已销毁的 WebView（抛异常 + 整条 WebView 泄漏）。
      */
     fun release() {
+        // 先置位再中断：两个守护线程的 while 条件依赖它，interrupt 用于打断 sleep
+        released = true
+        try { jsProbeThread?.interrupt() } catch (_: Exception) {}
+        try { watchdogThread?.interrupt() } catch (_: Exception) {}
         try { if (com.ddtv.app.core.RepairTaskManager.listener != null) com.ddtv.app.core.RepairTaskManager.listener = null } catch (_: Exception) {}
         try { if (com.ddtv.app.core.RoomManager.toastListener != null) com.ddtv.app.core.RoomManager.toastListener = null } catch (_: Exception) {}
         try { if (com.ddtv.app.core.ListenPlayer.listener != null) com.ddtv.app.core.ListenPlayer.listener = null } catch (_: Exception) {}

@@ -361,6 +361,9 @@ class MainActivity : AppCompatActivity() {
         try { RoomManager.removeListener(uiRoomListener) } catch (_: Exception) {}
         try { LiveRecorder.removeListener(uiRecorderListener) } catch (_: Exception) {}
         if (Logger.listener != null) Logger.listener = null
+        // AccountManager 的 listener 同样捕获了 this（含 WebView）：单槽 var 不清会让
+        // 旧 Activity 永不回收，且旧实例仍会向已销毁的 WebView 推登录/二维码事件
+        try { if (com.ddtv.app.core.AccountManager.listener != null) com.ddtv.app.core.AccountManager.listener = null } catch (_: Exception) {}
         // 释放桥的全局监听器（单槽 var 捕获 WebView），再销毁 WebView：
         // 否则残留 lambda 会持续向已销毁的 WebView 推事件（异常 + 整条 WebView 泄漏）
         try { bridge.release() } catch (_: Exception) {}

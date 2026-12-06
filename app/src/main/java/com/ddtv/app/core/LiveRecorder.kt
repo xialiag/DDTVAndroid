@@ -109,7 +109,14 @@ object LiveRecorder {
         /** 当前录制线路 URL（Listen 听直播据此选不同 CDN host 错开，避免同节点并发取流） */
         @Volatile var streamUrl: String = ""
         /** 本次录制会话是否曾产生过可用产物（分段被阈值删除后仍为 true，用于停止时判断是否要落历史/弹幕） */
+        private val hadProductUsed = java.util.concurrent.atomic.AtomicBoolean(false)
         @Volatile var hadProduct: Boolean = false
+
+        /** 取用（并消费）"本会话有产物"标记：保证同一会话只通知一次结束事件 */
+        fun consumeHadProduct(): Boolean {
+            if (!hadProduct) return false
+            return hadProductUsed.compareAndSet(false, true)
+        }
     }
 
     /** 当前录制线路的 CDN host（听直播选线用）；未录制返回 null */
@@ -124,9 +131,21 @@ object LiveRecorder {
 
     /** 判断文件是否正被某房间录制写入（修复/删除等操作必须避开，否则会打断录制） */
     fun isFileBeingRecorded(path: String): Boolean {
-        val target = File(path).absolutePath
+        // 路径口径必须与桥层 isRecordPath(canonicalPath) 一致：
+        // /sdcard 与 /storage/emulated/0 是同一挂载的双入口，用户手输 /sdcard/... 时
+        // absolutePath 比对会失配 → 正在录制的文件被判定"未录制"，可被删除/修复，
+        // 修复成功后 repairDeleteSource 还会把正在写的源文件删掉（整段丢失）。
+        val absolute = try { File(path).absolutePath } catch (_: Exception) { path }
+        val canonical = try { File(path).canonicalPath } catch (_: Exception) { absolute }
         synchronized(running) {
-            return running.values.any { it.card.recFile == target }
+            return running.values.any { t ->
+                val rf = t.card.recFile
+                if (rf.isEmpty()) return@any false
+                if (rf == absolute || rf == canonical || rf == path) return@any true
+                // 兜底：互相 canonical 化后比对（任一侧可能是 /sdcard 写法）
+                val rfCanon = try { File(rf).canonicalPath } catch (_: Exception) { rf }
+                rfCanon == canonical
+            }
         }
     }
 
@@ -227,9 +246,28 @@ object LiveRecorder {
     }
 
     fun stopAll() {
-        synchronized(running) {
-            running.values.forEach { it.cancel.set(true) }
+        val tasks = synchronized(running) {
+            val list = running.values.toList()
+            list.forEach {
+                it.cancel.set(true)
+                it.conn?.disconnect()   // 打断阻塞 read，让录制线程立即退出
+            }
             running.clear()
+            list
+        }
+        // 有产物的会话要落历史：清空 running 后录制线程的收尾会因 isRecording=false 而可能
+        // 不再触发通知，这里补一次（幂等：notifyLiveEnded 内部按已记录去重）
+        tasks.forEach { t ->
+            // hadProduct 一次性消费：避免录制线程收尾与这里各通知一次 → 历史重复记录
+            val first = t.consumeHadProduct()
+            if (first) {
+                try { notifyLiveEnded(t.card.roomId, t.card.files.toList(), "stopped") } catch (_: Exception) {}
+            }
+            // 复位运行态，避免重启后 UI 仍显示"正在录制"（recState 只在录制线程置位）
+            try {
+                if (t.card.recState == "recording") t.card.recState = "idle"
+                t.card.recFile = ""
+            } catch (_: Exception) {}
         }
     }
 
@@ -285,6 +323,9 @@ object LiveRecorder {
                     // 继续重试只会每2秒刷"获取失败"日志；停止尝试，等真实开播(status 1)后由轮询/开播事件重新拉起
                     2 -> {
                         Logger.w("Recorder", "[${card.name}] 轮播中无可用流，停止录制尝试(等待真实开播)")
+                        // 本轮若已录出产物（如开播瞬间拉起、随后转入轮播），必须落历史，
+                        // 否则这段文件成为"无人认领"的孤儿（不进历史也不触发转封装）
+                        if (task.hadProduct) notifyLiveEnded(roomId, card.files.toList(), "live_ended")
                         break
                     }
                     else -> {
@@ -336,15 +377,28 @@ object LiveRecorder {
                 info.flvLines.ifEmpty { listOf(info.flvUrl) }
             }
             val pcdnLines = if (mode == "hls") info.hlsPcdnLines else info.flvPcdnLines
-            val lines = primary + pcdnLines
+            // 必须过滤空串：primary 用 ifEmpty{listOf(url)} 补位时，若 url 本身为空（该形态无 CDN 线路、
+            // 只有 PCDN），"lines" 里会混进空串，被 lineRound 轮到时白等一轮 retryDelay，
+            // 且 isPcdn 按 idx>=primary.size 判定会与真实线路错位（PCDN 被当 CDN 用浏览器指纹 → 403）
+            val lines = (primary + pcdnLines).filter { it.isNotBlank() }
+            if (lines.isEmpty()) {
+                Logger.w("Recorder", "[${card.name}] ${mode.uppercase()} 无可用的非空线路")
+                card.lastError = "无可用直播线路"
+                break
+            }
             val idx = lineRound % lines.size
             val lineUrl = lines.getOrElse(idx) { lines.first() }
             lineRound++
-            val isPcdn = idx >= primary.size
+            // 按内容判定而非按下标推算：下标口径在过滤空串后不再可靠
+            val isPcdn = lineUrl in pcdnLines
             Logger.i("Recorder", "[${card.name.ifEmpty { card.roomId.toString() }}] 使用线路 ${idx + 1}/${lines.size} (${mode.uppercase()}${if (isPcdn) " PCDN" else ""})")
 
-            // 段边界迁移：上一分片已关闭(无打开句柄)，强制迁移遗留占位目录（名字补全后一个分片内归位）
-            RoomManager.migratePlaceholderFolder(card, force = true)
+            // 段边界迁移：上一分片已关闭(无打开句柄)，强制迁移遗留占位目录（名字补全后一个分片内归位）。
+            // 仅在本会话已有产物时执行：零产物（轮播/付费/取流失败）反复进出时迁移没有意义，
+            // 且合并同名文件时可能出现"视频进新目录、封面留旧目录"的半合并状态。
+            if (task.hadProduct || card.files.isNotEmpty()) {
+                RoomManager.migratePlaceholderFolder(card, force = true)
+            }
 
             val result = if (mode == "hls") {
                 if (lineUrl.isEmpty()) {
@@ -684,7 +738,13 @@ object LiveRecorder {
             return false
         }
         if (file.endsWith(".flv")) fixFlvTail(File(file))
-        if (!finalizeSegment(card, file)) return false
+        if (!finalizeSegment(card, file)) {
+            // 文件被阈值/小文件规则删除：必须清 recFile，
+            // 否则 isFileBeingRecorded 对该房间旧路径恒为 true（幽灵），
+            // 修复/删除/批量扫描全部被拒，且不会再被复位
+            if (card.recFile == file) card.recFile = ""
+            return false
+        }
         val finalized = afterSegmentFinalized(card, file)
         if (finalized.isNotEmpty()) {
             markHadProduct(card.roomId)
@@ -937,7 +997,12 @@ object LiveRecorder {
                     // 解析分片
                     val segments = parseM3u8(m3u8Text)
                     if (segments.isEnd && currentLocation < 0 && segments.items.isEmpty()) {
-                        // 一开始就 ENDLIST：没有流
+                        // 一开始就 ENDLIST：没有流。必须清掉刚创建的 0 字节文件与 files 记录，
+                        // 否则每次重试都留一个空 mp4 并累进 card.files（历史 fileCount 注水）
+                        Logger.w("Recorder", "[${card.name}] [HLS] 首轮即 ENDLIST，无分片")
+                        try { java.io.File(file).delete() } catch (_: Exception) {}
+                        card.files.remove(file)
+                        card.recFile = ""
                         return null
                     }
                     // 增量下载
@@ -1004,6 +1069,10 @@ object LiveRecorder {
                     if (segments.isEnd) {
                         // 收到 ENDLIST，收尾
                         if (!downloadedAny && bytesForThisSegment == 0L && currentLocation < 0) {
+                            // ENDLIST 且一个分片都没下载到：清掉空的半成品，避免累积 0 字节 mp4
+                            try { java.io.File(file).delete() } catch (_: Exception) {}
+                            card.files.remove(file)
+                            card.recFile = ""
                             return null
                         }
                         stopWatch.stop()
@@ -1020,6 +1089,11 @@ object LiveRecorder {
             }
         } catch (e: Exception) {
             Logger.w("Recorder", "[${card.name}] [HLS] 异常: ${e.message}")
+        } finally {
+            // 兜底：段体内有 4 处提前 return null（初始化失败/一开始就 ENDLIST/无分片失败重试耗尽），
+            // 它们绕过了 finishSegment 里的 markSegmentClosed。不在这里释放的话，
+            // 该房间会被永久标记为"有打开的分段文件"→ 目录再也不能迁移、录好的文件不能修复/删除。
+            markSegmentClosed(card.roomId)
         }
 
         // 收尾（含仅录音频时的 m4a 提取；文件被外部删除则清理记录，不留幽灵条目）

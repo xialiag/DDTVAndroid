@@ -474,21 +474,33 @@ object RoomManager {
             danmakuStatus.remove(roomId)
             rooms.remove(roomId)
         } ?: return
-        // 锁外：停线程、落弹幕存档、持久化房间表
+        // 锁外：停线程、持久化房间表（这两步快，保持同步以让 UI 立刻响应）
         try { stopRecording(card) } catch (_: Exception) {}
         try { stopDanmaku(roomId) } catch (_: Exception) {}
         try { WatchHeartbeat.unregister(roomId) } catch (_: Exception) {}
-        try { saveDanmakuFile(card) } catch (_: Exception) {}
         saveRooms()
         notifyRoomsChanged()
+        // 弹幕存档写盘（读整份 jsonl + 写 json + 4 份 CSV）放到后台：
+        // removeRoom 由同步桥调用，terminate 在 JS 线程执行会让 WebView 冻结数百 ms~数秒（ANR）。
+        Thread({
+            try { saveDanmakuFile(card) } catch (_: Exception) {}
+        }, "RemoveRoomSave-$roomId").apply { isDaemon = true; start() }
     }
 
     fun updateRoom(roomId: Long, block: (RoomCard) -> Unit) {
-        rooms[roomId]?.let {
-            block(it)
-            saveRooms()
-            notifyRoomUpdate(roomId)
+        val card = rooms[roomId] ?: return
+        try {
+            block(card)
+        } catch (e: Exception) {
+            // block 内的副作用（如 ensureDanmaku 建连接）可能抛异常：
+            // 此时不能跳过 saveRooms，否则内存已改一半而磁盘仍旧值，重启后"设置回退"
+            Logger.w("Room", "updateRoom 回调异常 room=$roomId: ${e.message}")
         }
+        // 复核存在性：block 期间该房间可能已被 removeRoom 摘除，
+        // 此时再 saveRooms 会把已删房间写回 prefs（重启后"删掉的房间又出现"）
+        if (rooms[roomId] !== card) return
+        saveRooms()
+        notifyRoomUpdate(roomId)
     }
 
     // ============ 轮询检测（移植 DetectRoom.RoomLoopDetection） ============
@@ -509,7 +521,9 @@ object RoomManager {
                         isFirstRound = false
                     }
                 }
-                try { Thread.sleep(settings.pollInterval * 1000L) } catch (_: InterruptedException) { break }
+                try {
+                    Thread.sleep(settings.pollInterval.coerceIn(5, 3600) * 1000L)
+                } catch (_: InterruptedException) { break }
             }
         }, "RoomPoll").also { it.isDaemon = true; it.start() }
     }
@@ -1014,9 +1028,16 @@ object RoomManager {
                 })
             }
             // 带 .json 后缀(此前写成无后缀文件,与 files 记录/字幕扫描不一致)
-            java.io.File(base.absolutePath + ".json").writeText(
-                """{"roomId":${card.roomId},"name":"${card.name}","count":${arr.length()},"items":${arr.toString(2)}}""",
-                Charsets.UTF_8)
+            // 必须用 JSONObject 序列化：主播名可能含引号/反斜杠/换行，
+            // 手工拼接会产出非法 JSON → DanmakuExport/recoverDanmakuJsonl 解析失败，
+            // 用户表现为"明明录满屏弹幕，导出字幕却一条没有"
+            val doc = org.json.JSONObject().apply {
+                put("roomId", card.roomId)
+                put("name", card.name)
+                put("count", arr.length())
+                put("items", arr)
+            }
+            java.io.File(base.absolutePath + ".json").writeText(doc.toString(2), Charsets.UTF_8)
 
             // 2) 分类 CSV（对齐原版 Danmu.SaveDanmu / SevaGift / SevaGuardBuy / SC）
             fun fmtTime(t: Long) = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.CHINA).format(java.util.Date(t))
@@ -1061,10 +1082,13 @@ object RoomManager {
 
     fun getRecentDanmaku(roomId: Long, limit: Int = 100): List<DanmakuItem> {
         val dq = danmakuBuffer[roomId] ?: return emptyList()
-        // 从尾部取 limit 条（保持时间正序）
-        val out = ArrayList<DanmakuItem>(limit)
+        // limit 来自 JS，可能为负数/超大：负数会让 ArrayList(容量) 与 takeLast 直接抛异常
+        val n = limit.coerceIn(0, 2000)
+        if (n == 0) return emptyList()
+        // 从尾部取 n 条（保持时间正序）
+        val out = ArrayList<DanmakuItem>(n)
         val it = dq.descendingIterator()
-        while (it.hasNext() && out.size < limit) out.add(it.next())
+        while (it.hasNext() && out.size < n) out.add(it.next())
         out.reverse()
         return out
     }
@@ -1073,7 +1097,8 @@ object RoomManager {
 
     fun loadSettings() {
         settings = AppSettings(
-            pollInterval = prefs.getInt("poll_interval", 15),
+            // 兜底：旧版本/异常 prefs 可能是负数或超大值，直接喂给 Thread.sleep 会杀死轮询线程
+            pollInterval = prefs.getInt("poll_interval", 15).coerceIn(5, 3600),
             recordMode = prefs.getString("record_mode", "auto") ?: "auto",
             defaultQuality = prefs.getInt("quality_default", 10000),
             autoRecordDefault = prefs.getBoolean("auto_record_default", true),

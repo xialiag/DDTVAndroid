@@ -93,22 +93,28 @@ object RepairTaskManager {
     }
 
     /** 提交任务，返回任务对象 */
+    private val submitLock = Any()
+
     fun submit(input: String, mode: String): Task {
-        // 去重：同一文件同一模式已在队列/运行中则不重复提交。
-        // 三个提交源（启动补转/UI/批量扫描）会并发提交同一文件，重复条目会让
-        // worker 串行跑两次 FFmpeg，第二次用 -y 覆盖正在写的产物。
-        tasks.find { it.input == input && it.mode == mode && (it.state == "pending" || it.state == "running") }
-            ?.let { return it }
-        // 上限保护：任务列表无界增长会让 notifyChanged 每次 O(n) 拷贝并推给 JS
-        if (tasks.size > MAX_TASKS) {
-            val removable = tasks.filter { it.state == "done" || it.state == "failed" || it.state == "cancelled" }
-                .sortedBy { it.finishTime }
-            var need = tasks.size - MAX_TASKS
-            for (r in removable) { if (need <= 0) break; tasks.remove(r); need-- }
+        // 去重 + 入队必须是一个原子操作：三个提交源在三条线程上并发 submit 同一文件时，
+        // 非原子的 check-then-act 会让两个调用都通过 find()（都还没 add），
+        // 产生两条同 input 的任务 → worker 串行跑两次 FFmpeg（第二次 -y 覆盖产物），
+        // 且其中一条可能永远停在 pending（队列已空无人再 take）。
+        val t = synchronized(submitLock) {
+            tasks.find { it.input == input && it.mode == mode && (it.state == "pending" || it.state == "running") }
+                ?.let { return it }
+            // 上限保护：任务列表无界增长会让 notifyChanged 每次 O(n) 拷贝并推给 JS
+            if (tasks.size > MAX_TASKS) {
+                val removable = tasks.filter { it.state == "done" || it.state == "failed" || it.state == "cancelled" }
+                    .sortedBy { it.finishTime }
+                var need = tasks.size - MAX_TASKS
+                for (r in removable) { if (need <= 0) break; tasks.remove(r); need-- }
+            }
+            val task = Task(id = idSeq.getAndIncrement(), input = input, mode = mode)
+            tasks.add(0, task)
+            queue.offer(task)
+            task
         }
-        val t = Task(id = idSeq.getAndIncrement(), input = input, mode = mode)
-        tasks.add(0, t)
-        queue.offer(t)
         notifyChanged()
         ensureWorker()
         return t
