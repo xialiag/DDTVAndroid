@@ -280,7 +280,24 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
 
     // ============ UP 搜索添加直播间 ============
 
-    /** 按 UP 名搜索直播间，返回 JSON 数组 */
+    /**
+     * 异步搜索 UP 主（推荐）：同步版会阻塞 JS 线程最长 30s（网络超时 + 可能多页）。
+     * 立即返回，结果经 search_result 事件回推。
+     */
+    @JavascriptInterface
+    fun searchLiveUsersAsync(keyword: String, reqId: Long) {
+        Thread({
+            var items = "[]"
+            try { items = searchLiveUsers(keyword) } catch (_: Exception) {}
+            pushToJs(JSONObject().apply {
+                put("type", "search_result")
+                put("reqId", reqId)
+                put("items", JSONArray(items))
+            })
+        }, "SearchUp").apply { isDaemon = true; start() }
+    }
+
+    /** 按 UP 名搜索直播间，返回 JSON 数组（同步版，仅保留给内部/兼容调用） */
     @JavascriptInterface
     fun searchLiveUsers(keyword: String): String {
         val arr = JSONArray()
@@ -1754,6 +1771,18 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
 
     /** 推事件给 JS：JSONObject 重载，从 API 层杜绝手工拼 JSON（含未转义的换行/引号）。 */
     fun pushToJs(event: JSONObject) = pushToJs(event.toString())
+
+    /**
+     * 释放桥持有的全局监听器与 WebView 引用。
+     * 这三个 listener 是单槽 @Volatile var，捕获了 this（含 WebView）。Activity 重建后
+     * 单例仍存活 → 每次事件都 pushToJs 到已销毁的 WebView（抛异常 + 整条 WebView 泄漏）。
+     */
+    fun release() {
+        try { if (com.ddtv.app.core.RepairTaskManager.listener != null) com.ddtv.app.core.RepairTaskManager.listener = null } catch (_: Exception) {}
+        try { if (com.ddtv.app.core.RoomManager.toastListener != null) com.ddtv.app.core.RoomManager.toastListener = null } catch (_: Exception) {}
+        try { if (com.ddtv.app.core.ListenPlayer.listener != null) com.ddtv.app.core.ListenPlayer.listener = null } catch (_: Exception) {}
+        danmakuQueue.clear()
+    }
 
     fun pushRoomsChanged() = pushToJs("""{"type":"rooms_changed"}""")
     fun pushRoomUpdate(roomId: Long) = pushToJs("""{"type":"room_update","roomId":$roomId}""")

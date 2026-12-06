@@ -361,6 +361,16 @@ class MainActivity : AppCompatActivity() {
         try { RoomManager.removeListener(uiRoomListener) } catch (_: Exception) {}
         try { LiveRecorder.removeListener(uiRecorderListener) } catch (_: Exception) {}
         if (Logger.listener != null) Logger.listener = null
+        // 释放桥的全局监听器（单槽 var 捕获 WebView），再销毁 WebView：
+        // 否则残留 lambda 会持续向已销毁的 WebView 推事件（异常 + 整条 WebView 泄漏）
+        try { bridge.release() } catch (_: Exception) {}
+        try {
+            webView.removeJavascriptInterface("AndroidBridge")
+            webView.stopLoading()
+            webView.loadUrl("about:blank")
+            webView.removeAllViews()
+            webView.destroy()
+        } catch (_: Exception) {}
         super.onDestroy()
     }
 }

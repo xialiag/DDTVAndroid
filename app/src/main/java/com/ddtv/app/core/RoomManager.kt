@@ -466,19 +466,22 @@ object RoomManager {
     }
 
     fun removeRoom(roomId: Long) {
-        synchronized(lock) {
-            rooms.remove(roomId)?.let { card ->
-                stopRecording(card)
-                stopDanmaku(roomId)
-                WatchHeartbeat.unregister(roomId)
-                saveDanmakuFile(card)
-            }
+        // 锁内只做内存移除与快照：saveDanmakuFile 会读整份 jsonl 并写 json+多份 CSV，
+        // 原先放在锁内会让弹幕量大的直播"删房间"持锁数百 ms~数秒，
+        // addRoom/updateRoom/轮询全部排队，且 removeRoom 由同步桥调用 → WebView 一起卡住。
+        val card = synchronized(lock) {
             danmakuBuffer.remove(roomId)  // 清理弹幕缓冲，释放内存
             danmakuCooldown.remove(roomId)  // 否则重新添加该房间时冷却会错误生效
             danmakuStatus.remove(roomId)
-            saveRooms()
-            notifyRoomsChanged()
-        }
+            rooms.remove(roomId)
+        } ?: return
+        // 锁外：停线程、落弹幕存档、持久化房间表
+        try { stopRecording(card) } catch (_: Exception) {}
+        try { stopDanmaku(roomId) } catch (_: Exception) {}
+        try { WatchHeartbeat.unregister(roomId) } catch (_: Exception) {}
+        try { saveDanmakuFile(card) } catch (_: Exception) {}
+        saveRooms()
+        notifyRoomsChanged()
     }
 
     fun updateRoom(roomId: Long, block: (RoomCard) -> Unit) {

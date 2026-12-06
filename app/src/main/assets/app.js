@@ -1940,6 +1940,7 @@ function onNativeEvent(evt) {
     case 'qrcode': renderQrcode(evt); break;
     case 'files_changed': loadFiles(); if(state.view==='tools') renderToolsPanel(); else if(state.view==='files'){ updateFileListPageSilent(); renderSidebar(); } break;
     case 'file_picked': if(state.view==='tools') onFilePicked(evt.path); break;
+    case 'search_result': applySearchResult(evt); break;
     // 原生侧关键失败反馈（开始录制失败/文件损坏等），此前只进日志用户看不到
     case 'toast': toast(evt.msg||'', evt.level==='err'?'err':evt.level==='info'?'ok':'warn'); break;
     case 'follow_groups':
@@ -2259,10 +2260,21 @@ function doRoomSearch() {
   if (!box) return;
   if (btn) btn.disabled = true;
   box.innerHTML = '<div class="sb-empty">搜索中…</div>';
-  let items = [];
-  try { items = JSON.parse(AndroidBridge.searchLiveUsers(kw)); } catch(e) {}
+  // 改异步：同步桥会冻结 JS 线程最长 30s，结果经 search_result 事件回推
+  state._searchReqId = (state._searchReqId || 0) + 1;
+  state._searchBox = box;
+  try { AndroidBridge.searchLiveUsersAsync(kw, state._searchReqId); }
+  catch (e) { if (btn) btn.disabled = false; box.innerHTML = '<div class="sb-empty">搜索失败，请重试</div>'; }
+  return;
+}
+function applySearchResult(evt) {
+  if (state._searchReqId && evt.reqId !== state._searchReqId) return;  // 过期响应
+  const box = state._searchBox || $('#editorBody');
+  const btn = $('#sbSearchBtn');
   if (btn) btn.disabled = false;
+  const items = evt.items || [];
   state._searchResults = items;
+  if (!box) return;
   if (!items.length) { box.innerHTML = '<div class="sb-empty">没有找到相关UP主，试试更精确的名字</div>'; return; }
   box.innerHTML = items.map(u => `
     <div class="vc-item" data-rid="${u.roomId}">
