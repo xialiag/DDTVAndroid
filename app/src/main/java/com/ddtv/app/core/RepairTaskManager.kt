@@ -62,7 +62,11 @@ object RepairTaskManager {
     fun persistPending(ctx: android.content.Context) {
         try {
             val arr = org.json.JSONArray()
-            tasks.filter { it.state == "pending" || it.state == "running" }.forEach { t ->
+            // 只持久化 running（真正被打断的那条），并限 10 条：
+            // 原实现把全部 pending 也存下，录制目录残留数百个 flv 时会写几百条；
+            // 下次启动 restorePending 原样全部重新入队 → 冷启动瞬间数百个 FFmpeg 串行洪峰
+            // → 系统 LMK 杀进程 → 重启再恢复，形成"打开即卡死/被杀"的循环。
+            tasks.filter { it.state == "running" }.take(10).forEach { t ->
                 arr.put(org.json.JSONObject().apply { put("input", t.input); put("mode", t.mode) })
             }
             ctx.getSharedPreferences("ddtv_repair", android.content.Context.MODE_PRIVATE)
@@ -78,10 +82,13 @@ object RepairTaskManager {
             prefs.edit().remove("pending").apply()
             if (s.isBlank()) return
             val arr = org.json.JSONArray(s)
-            for (i in 0 until arr.length()) {
+            // 上限 8：即便旧版本写入了数百条，也不能一次全部重放
+            val n = minOf(arr.length(), 8)
+            for (i in 0 until n) {
                 val o = arr.getJSONObject(i)
                 submit(o.optString("input"), o.optString("mode", "repair"))
             }
+            if (arr.length() > n) android.util.Log.w("RepairQueue", "恢复队列截断: ${arr.length()} -> $n")
         } catch (_: Exception) {}
     }
 

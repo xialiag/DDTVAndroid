@@ -660,7 +660,7 @@ function renderRoomDetail(rid, container) {
       <div class="head-info">
         <div class="detail-title">${esc(r.name||'房间 '+r.roomId)}</div>
         <div class="detail-meta"><span class="state-pill ${isLive?'state-running':'state-offline'}">${isLive ? (r.liveStatus===2?'● 轮播':'● LIVE') : '● OFFLINE'}</span>
-          ${esc(r.title||'未开播')}</div>
+          <span class="meta-title">${esc(r.title||'未开播')}</span></div>
         <div class="room-meta-line">
           <span>${ic('home',13)} ${r.roomId}${r.shortId?' (短号 '+r.shortId+')':''}</span>
           <span>${ic('user',13)} UID ${r.uid||'-'}</span>
@@ -762,13 +762,29 @@ function refreshDanmakuStatus() {
     else if (room && !room.danmakuOpen) empty = '弹幕未开启（房间设置里打开「弹幕监听」）';
     else if (room && room.liveStatus !== 1 && room.liveStatus !== 2) empty = '主播未开播，暂无弹幕';
     else empty = '未连接';
-    const e = stream && stream.querySelector('.dm-empty');
-    if (e) e.textContent = empty;  // 有弹幕时占位已被 appendDanmaku 移除，此处 e 仅无弹幕时存在
+    // 仅当没有弹幕条目时才显示占位；有内容时保持隐藏，避免遮挡
+    if (stream && !stream.querySelector('.dm-item')) ensureDmPlaceholder(stream, empty);
+    else { const e2 = stream && stream.querySelector('.dm-empty'); if (e2) e2.style.display = 'none'; }
   } catch(e){}
 }
 
 function switchDanmakuRoom(rid) { state.danmakuRoom = Number(rid); try { localStorage.setItem('ddtv_dmroom', String(rid)); } catch(e){} renderEditor(); }
-function clearDanmaku() { const s=$('#dmStream'); if(s) s.innerHTML=''; }
+/** 确保弹幕区有占位节点（占位现在常驻，仅通过 display 切换显示） */
+function ensureDmPlaceholder(stream, text) {
+  if (!stream) return null;
+  let e = stream.querySelector('.dm-empty');
+  if (!e) { e = document.createElement('div'); e.className = 'dm-empty'; stream.appendChild(e); }
+  e.textContent = text || '';
+  e.style.display = '';
+  return e;
+}
+function clearDanmaku() {
+  const s = $('#dmStream');
+  if (!s) return;
+  // 只清弹幕条目，占位节点保留并重新显示（否则清空后面板一片空白）
+  s.querySelectorAll('.dm-item').forEach(n => n.remove());
+  ensureDmPlaceholder(s, '已清空，等待新弹幕…');
+}
 function goLogin() { switchView('account'); }
 
 let _dmSending = false;
@@ -807,7 +823,10 @@ function appendDanmaku(dm, noScroll, skipDedup) {
   // 普通弹幕去重：5 秒窗口内相同用户+内容只显示一次（防重连/协议重发刷屏）
   // 历史加载(skipDedup)不去重：避免刷屏弹幕被大量滤掉导致“显示少、只剩礼物”
   if (dm.type==='DANMU_MSG' && !skipDedup && isDupDanmaku(dm.user, dm.content)) return;
-  if(stream.querySelector('.dm-empty')) stream.innerHTML='';
+  // 不能整块清空：占位节点是"未连接/无弹幕"提示的唯一载体，
+  // 一旦删掉，断流或清空后面板就是纯空白，用户无法判断状态（也看不到"点击重试"）
+  const empty = stream.querySelector('.dm-empty');
+  if (empty) empty.style.display = 'none';
   const cls=dm.type==='SEND_GIFT'?'gift':dm.type==='SUPER_CHAT_MESSAGE'?'sc':(dm.type==='GUARD_BUY'||dm.type==='GUARD_RENEW')?'guard':'';
   const color=dm.type==='DANMU_MSG'&&dm.color?`style="color:#${('000000'+dm.color.toString(16)).slice(-6)}"`:'';
   const el=document.createElement('div'); el.className='dm-item '+cls;
@@ -1040,10 +1059,22 @@ function toggleHistSelectAll(){
 }
 function deleteSelectedHist() {
   if (!_histSel.size) { toast('请先选择记录','warn'); return; }
-  const n = _histSel.size;
+  // 快照选中记录的 (name,time)：下标在并发下会漂移——录制结束时 addHistory 会
+  // 把新条目插到 0，所有下标整体 +1，直接按下标删除会删错记录。
+  const picked = [..._histSel].map(i => state.history[i]).filter(Boolean)
+    .map(h => ({ name: h.name, time: h.time }));
+  const n = picked.length;
+  if (!n) { toast('选中记录已失效','warn'); _histSel.clear(); return; }
   showModal({ title:'删除 '+n+' 条录制历史?', msg:'删除后不可恢复', okText:'删除',
     onOk: () => {
-      const r = JSON.parse(AndroidBridge.deleteHistories(JSON.stringify([..._histSel])));
+      // 重新拉取并按 (name,time) 反查当前下标，再一次性删除
+      let idxs = [];
+      try {
+        const cur = JSON.parse(AndroidBridge.getHistories());
+        idxs = picked.map(p => cur.findIndex(h => h.name === p.name && h.time === p.time)).filter(i => i >= 0);
+      } catch (e) { idxs = [..._histSel]; }
+      if (!idxs.length) { toast('记录已变化，请重新选择','warn'); _histSel.clear(); loadHistory(); renderHistoryPanel(); return; }
+      const r = JSON.parse(AndroidBridge.deleteHistories(JSON.stringify(idxs)));
       toast(r.msg||'已删除', r.code<0?'err':'ok');
       _histSel.clear(); _histManage=false; loadHistory(); renderHistoryPanel();
     } });
@@ -1096,20 +1127,23 @@ function renderToolsPanel() {
   </div>`;
   refreshRepairTasks();
 }
-let _toolPath='';
+// 工具页选中的文件路径：WebView 被系统回收后 reload 会丢内存变量，
+// 导致"选完文件回来显示未选择"——落 localStorage 以便自愈后恢复
+let _toolPath=(function(){ try{ return localStorage.getItem('ddtv_toolpath')||''; }catch(e){ return ''; } })();
+function setToolPath(p){ _toolPath=p||''; try{ localStorage.setItem('ddtv_toolpath', _toolPath); }catch(e){} }
 const REPAIR_MODE_LABEL = { remux:'快速转封装', repair:'修复损坏', transcode:'完整转码' };
 const REPAIR_STATE_LABEL = { pending:'等待中', running:'进行中', done:'完成', failed:'失败', cancelled:'已取消' };
 function selectToolFile(el) {
   document.querySelectorAll('#toolsFileList .vc-item').forEach(x=>x.classList.remove('vc-checked'));
   el.classList.add('vc-checked');
-  _toolPath=el.dataset.path;
+  setToolPath(el.dataset.path);
   $('#toolSel').textContent='已选择: '+_toolPath.split('/').pop();
 }
 function pickToolFile() {
   try { AndroidBridge.pickFile('*/*'); } catch(e){ toast('无法打开文件选择器：'+e,'err'); }
 }
 function onFilePicked(path) {
-  _toolPath=path;
+  setToolPath(path);
   $('#toolSel').textContent='已选择: '+path.split('/').pop()+'（文件管理器）';
   toast('文件已选择','ok');
 }
@@ -1148,7 +1182,10 @@ function refreshRepairTasks() {
 function renderRepairTasks(tasks) {
   const el = $('#repairTasks');
   if (!el) return;
-  const sig = tasks.map(t=>t.id+'|'+t.state+'|'+t.output+'|'+t.error).join(';');
+  // 签名必须包含 finishTime：完成时 state 先变 done 再写 finishTime，
+  // 若签名只看 state，同一 300ms 窗口内的两次推送会被判定"无变化"，
+  // 导致"用时 N 秒"永远不显示
+  const sig = tasks.map(t=>t.id+'|'+t.state+'|'+t.output+'|'+t.error+'|'+t.finishTime).join(';');
   if (sig === _tasksSig) return;  // 无变化跳过重建
   _tasksSig = sig;
   if (!tasks.length) { el.innerHTML = '<div class="sb-empty">暂无任务</div>'; return; }
@@ -1881,7 +1918,6 @@ function updateStatusbar() {
 function onNativeEvent(evt) {
   // 单条脏数据不应中断整个事件处理
   try {
-    state.lastEventTs = Date.now();  // 事件停滞检测用
     switch(evt.type) {
     case 'rooms_changed': refreshRooms(); if(state.view==='history') renderHistoryPanel(); break;
     case 'room_update': refreshRoomById(evt.roomId); break;
@@ -1894,7 +1930,9 @@ function onNativeEvent(evt) {
       } else if (evt.item) appendDanmaku(evt.item);
       break;
     case 'danmaku_status':
-      // 弹幕连接状态：失败时可点击重连
+      // 必须过滤 roomId：Kotlin 对所有房间都推送状态，
+      // 不过滤会让"后台别的房间断连"把当前正在看的房间状态刷成"连接失败"
+      if (evt.roomId != null && Number(evt.roomId) !== Number(state.danmakuRoom)) break;
       updateDmConn(!!evt.connected, evt.msg);
       break;
     case 'log': if(state.view==='log') appendLogDirect(evt.roomId,evt.level,evt.msg); break;
@@ -1929,7 +1967,7 @@ function onNativeEvent(evt) {
         const odt = $('#outputDirText');
         if (odt && state.view === 'settings') odt.textContent = evt.path;
       }
-      toast('录制目录已切换','ok');
+      // 不再 toast：saveOutputDir 成功后已提示"录制目录已保存"，重复会连弹两条
       break;
     case 'listen_status':
       // 在线听直播状态：更新本地状态 + 提示 + 刷新详情按钮文案
@@ -1960,7 +1998,14 @@ function onNativeEvent(evt) {
         okText:'前往下载', onOk: () => { try{ AndroidBridge.openUrl(evt.url); }catch(e){ toast('无法打开浏览器','err'); } } });
       break;
   }
-  } catch(e) { console.error('[DDTV] onNativeEvent', e); }
+    // 仅在整条事件链处理成功后才记时间戳：若提前记录，某个 case 抛异常会让
+    // "事件停滞兜底"误判为事件正常，UI 永久冻结在旧数据且再也不会触发全量刷新。
+    state.lastEventTs = Date.now();
+  } catch(e) {
+    console.error('[DDTV] onNativeEvent', e);
+    // 处理失败：清零时间戳，让 10s 兜底立即重新拉全量自愈
+    state.lastEventTs = 0;
+  }
 }
 
 /**
@@ -2013,13 +2058,19 @@ function updateRoomDetail(rid) {
   const isLive = r.liveStatus===1||r.liveStatus===2, rec = r.recState==='recording';
   // 状态药丸
   const pill = container.querySelector('.detail-meta .state-pill');
-  if (pill) { pill.className = 'state-pill '+(isLive?'state-running':'state-offline'); pill.textContent = isLive?'● LIVE':'● OFFLINE'; }
+  if (pill) {
+    pill.className = 'state-pill '+(isLive?'state-running':'state-offline');
+    // 保留轮播语义：首帧渲染区分了 "● 轮播"，增量更新不能压成 "● LIVE"
+    pill.textContent = isLive ? (r.liveStatus===2?'● 轮播':'● LIVE') : '● OFFLINE';
+  }
   // 标题
   const title = container.querySelector('.detail-title');
   if (title) title.textContent = r.name||('房间 '+r.roomId);
   // 直播标题
-  const meta = container.querySelector('.detail-meta');
-  if (meta && meta.lastChild) meta.lastChild.textContent = r.title||'未开播';
+  // 必须用独立节点定位：.detail-meta 的 lastChild 是模板里的空白文本节点，
+  // 直接写 textContent 会把缩进空白替换掉，标题则永远停留在首帧。
+  const metaTitle = container.querySelector('.detail-meta .meta-title');
+  if (metaTitle) metaTitle.textContent = r.title||'未开播';
   // 统计卡数值（已录制/速度/时长/弹幕）
   const values = container.querySelectorAll('.stat-card .sc-value');
   if (values.length >= 4) {

@@ -35,6 +35,21 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
         } catch (_: Exception) { false }
     }
 
+    /**
+     * 日志文件路径归属校验：只允许操作 logs 目录下的 ddtv_*.log / crash_*.txt。
+     * 与 isRecordPath 同族——桥方法接收的 path 来自 JS，必须视为不可信输入，
+     * 否则会把 shared_prefs 等敏感文件交给系统分享面板外发。
+     */
+    private fun isLogPath(path: String): Boolean {
+        return try {
+            val dir = Logger.logDir() ?: return false
+            val f = File(path).canonicalFile
+            val root = dir.canonicalPath
+            if (!f.path.startsWith(root + File.separator)) return false
+            f.name.matches(Regex("(ddtv_[0-9]+\\.log|crash_[0-9_]\\.+txt)"))
+        } catch (_: Exception) { false }
+    }
+
     init {
         // 修复任务状态变化 → 推 JS 任务列表
         com.ddtv.app.core.RepairTaskManager.listener = { pushRepairTasks() }
@@ -1430,6 +1445,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     /** 分享日志文件（系统分享面板） */
     @JavascriptInterface
     fun shareLogFile(path: String): String {
+        if (!isLogPath(path)) return """{"code":-1,"msg":"非法路径"}"""
         return try {
             val file = File(path)
             if (!file.exists()) return """{"code":-1,"msg":"文件不存在"}"""

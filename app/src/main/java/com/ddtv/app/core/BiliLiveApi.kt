@@ -27,6 +27,16 @@ object BiliLiveApi {
 
     private val wbiLock = Any()
 
+    /** 作废 WBI 密钥缓存：B 站会轮换 img_key/sub_key，指纹被风控时旧 key 会持续返回 -352。 */
+    fun invalidateWbiKey() {
+        synchronized(wbiLock) {
+            mixinKey = ""
+            imgKey = ""
+            subKey = ""
+        }
+        Logger.i("Api", "WBI 密钥已作废，下次请求重新获取")
+    }
+
     /** 获取 WBI 密钥（从 nav 接口，免登录也可用） */
     fun ensureWbiKey(): Boolean {
         if (mixinKey.isNotEmpty()) return true
@@ -477,16 +487,31 @@ object BiliLiveApi {
     data class DanmuServer(val host: String, val wssPort: Int, val token: String)
 
     fun getDanmuServer(roomId: Long): DanmuServer? {
+        // 风控 -352 常见原因是 WBI 密钥过期/被标记：作废旧 key 重取一次，
+        // 否则整个进程生命周期内弹幕与录制同时静默失效（重启 App 也未必恢复）。
+        return fetchDanmuServer(roomId, retry = true)
+    }
+
+    private fun fetchDanmuServer(roomId: Long, retry: Boolean): DanmuServer? {
         return try {
             // WBI 签名（与流解析一致）：getDanmuInfo 无 w_rid 会被风控拒 -352
-            // 动态 buvid3 对齐原版 DDTV（每次请求新生成，模拟浏览器行为）
             val url = signUrl(
                 "$LIVE_DOMAIN/xlive/web-room/v1/index/getDanmuInfo?id=$roomId&type=0&web_location=444.8"
             )
             val fp = ensureFingerprintCookie().replace(Regex("buvid3=[^;]*"), "buvid3=${stableBuvid()}")
             val body = Http.get(url, extraCookie = fp, referer = LIVE_WEB_DOMAIN)
             val obj = JSONObject(body)
-            if (obj.optInt("code") != 0) {
+            val code = obj.optInt("code")
+            if (code == -352 || code == -412) {
+                Logger.w("Api", "getDanmuInfo 风控 code=$code room=$roomId")
+                if (retry) {
+                    invalidateWbiKey()
+                    ensureWbiKey()
+                    return fetchDanmuServer(roomId, retry = false)
+                }
+                return null
+            }
+            if (code != 0) {
                 Logger.w("Api", "getDanmuInfo 失败 room=$roomId: ${obj.optString("message")}")
                 return null
             }

@@ -108,6 +108,8 @@ object LiveRecorder {
         @Volatile var retryCount = 0
         /** 当前录制线路 URL（Listen 听直播据此选不同 CDN host 错开，避免同节点并发取流） */
         @Volatile var streamUrl: String = ""
+        /** 本次录制会话是否曾产生过可用产物（分段被阈值删除后仍为 true，用于停止时判断是否要落历史/弹幕） */
+        @Volatile var hadProduct: Boolean = false
     }
 
     /** 当前录制线路的 CDN host（听直播选线用）；未录制返回 null */
@@ -126,6 +128,24 @@ object LiveRecorder {
         synchronized(running) {
             return running.values.any { it.card.recFile == target }
         }
+    }
+
+    /**
+     * 当前"有打开文件句柄"的房间集合：目录迁移/文件修复必须避开的真正判据。
+     * 与 isRecording 的区别：录制线程可能在两段之间的取流等待期（无句柄），
+     * 此时迁移目录是安全的；反之异常路径下 running 已清但句柄未关时，迁移会毁数据。
+     */
+    private val openSegments = java.util.Collections.synchronizedSet(HashSet<Long>())
+
+    fun markSegmentOpen(roomId: Long) { openSegments.add(roomId) }
+
+    fun markSegmentClosed(roomId: Long) { openSegments.remove(roomId) }
+
+    fun hasOpenSegment(roomId: Long): Boolean = openSegments.contains(roomId)
+
+    /** 记录本次会话已产生可用产物（分段被阈值删除不影响该标记） */
+    private fun markHadProduct(roomId: Long) {
+        synchronized(running) { running[roomId]?.hadProduct = true }
     }
 
     /** 房间当前是否在录制（Listen 在线听直播取流时据此错开线路，避免同一直播间并发取流被 B 站限流 403） */
@@ -342,7 +362,9 @@ object LiveRecorder {
             if (task.cancel.get()) {
                 Logger.i("Recorder", "[${card.name}] 手动停止录制")
                 // 手动停止也触发结束事件（对应原版 RecEndEvent + History 记录）
-                if (card.files.isNotEmpty()) notifyLiveEnded(roomId, card.files.toList(), "stopped")
+                // 用"本次会话是否产生过产物"判断，而不是当前 files 是否为空：
+                // 最后一段恰因阈值被删除时 files 为空，会导致整场历史/弹幕存档/转封装全部跳过。
+                if (task.hadProduct) notifyLiveEnded(roomId, card.files.toList(), "stopped")
                 break
             }
 
@@ -593,6 +615,42 @@ object LiveRecorder {
             (raf.readUnsignedByte().toLong() shl 8) or raf.readUnsignedByte().toLong())
 
     /**
+     * 把文件尾部对齐到最后一个完整 FLV tag，返回对齐后的字节数。
+     *
+     * 断流时会话可能在 tag 中途被截断，磁盘尾部留下半个 tag。若不先对齐就续写，
+     * 文件序列变成 [完整tag][半个tag][FLV头][新tag]...，收尾的 fixFlvTail 会在半个 tag
+     * 处 break 并把其后所有数据（含重连后新录的全部内容）截掉——静默丢数据。
+     */
+    private fun alignToLastCompleteTag(f: File): Long {
+        val len = f.length()
+        if (len <= 13) return len
+        try {
+            java.io.RandomAccessFile(f, "r").use { raf ->
+                // 跳过 9 字节 FLV 头 + 4 字节 prevTagSize0
+                var pos = 13L
+                var lastGood = 13L
+                while (pos + 11 <= len) {
+                    raf.seek(pos)
+                    val type = raf.readUnsignedByte() and 0x1F
+                    if (type != 8 && type != 9 && type != 18) break  // 非法 tag 类型：到此为止
+                    val size = readIntBE(raf)
+                    val tagEnd = pos + 11 + size + 4
+                    if (tagEnd > len) break  // 本 tag 不完整
+                    lastGood = tagEnd
+                    pos = tagEnd
+                }
+                if (lastGood < len) {
+                    Logger.w("Recorder", "续写前对齐尾部: 截除 ${len - lastGood} 字节不完整 tag")
+                }
+                return lastGood
+            }
+        } catch (e: Exception) {
+            Logger.w("Recorder", "对齐 FLV 尾部失败: ${e.message}")
+            return len
+        }
+    }
+
+    /**
      * append 续写重连后跳过服务器重复发送的 FLV 头(9 字节 FLV 头 + 4 字节 prevTagSize0)，
      * 避免文件中段插入 FLV 头破坏 FLV tag 序列。探测读 13 字节；若不是 FLV 头则写回，不丢字节。
      */
@@ -620,6 +678,8 @@ object LiveRecorder {
      * @return 是否有产物留下（供调用方判断是否触发结束事件）
      */
     private fun finishSegment(card: RoomCard, file: String, bytes: Long): Boolean {
+        // 段一旦进入收尾，句柄必然已关闭；解除"打开中"标记，允许后续目录迁移
+        markSegmentClosed(card.roomId)
         if (!File(file).exists()) {
             card.files.remove(file)
             card.recFile = ""
@@ -628,7 +688,10 @@ object LiveRecorder {
         if (file.endsWith(".flv")) fixFlvTail(File(file))
         if (!finalizeSegment(card, file, bytes)) return false
         val finalized = afterSegmentFinalized(card, file)
-        if (finalized.isNotEmpty()) notifySegmentEnd(card.roomId, finalized)
+        if (finalized.isNotEmpty()) {
+            markHadProduct(card.roomId)
+            notifySegmentEnd(card.roomId, finalized)
+        }
         return true
     }
 
@@ -672,6 +735,9 @@ object LiveRecorder {
         card.recFile = file
         card.files.add(file)
         card.recMode = "flv"
+        // 标记"该房间有打开的分段文件"：此期间禁止迁移录制目录，
+        // 否则 rename 后句柄继续写旧 inode，收尾时路径已不存在 → 整段丢失
+        markSegmentOpen(card.roomId)
         saveCoverIfNeeded(card, file)
         Logger.i("Recorder", "[${card.name}] [FLV] 开始录制: $file")
 
@@ -685,6 +751,17 @@ object LiveRecorder {
         while (!task.cancel.get()) {
             var broken = false
             var httpCode = 0  // 0=网络断流/EOF;4xx=地址被拒/过期
+            // 续写前把尾部对齐到最后一个完整 tag：上一次连接可能在 tag 中途断开，
+            // 直接续写会留下"半个 tag + 新 FLV 头"，收尾时 fixFlvTail 从半个 tag 处
+            // 截断，把重连后录的全部数据一起丢掉。仅 append 模式需要。
+            if (flvAppendOnReconnect && java.io.File(file).length() > 0) {
+                val aligned = alignToLastCompleteTag(java.io.File(file))
+                if (aligned < java.io.File(file).length()) {
+                    try { java.io.RandomAccessFile(file, "rw").use { it.setLength(aligned) } } catch (_: Exception) {}
+                    // 截断会让内存计数偏大，按实际文件长度校准
+                    bytesForThisSegment = aligned
+                }
+            }
             try {
                 FileOutputStream(file, true).use { fos ->
                     var conn: HttpURLConnection? = null
@@ -733,6 +810,10 @@ object LiveRecorder {
                             }
                             fos.write(buf, 0, read)
                             bytesForThisSegment += read
+                            // 成功收到数据说明本次连接健康：重置连续失败计数。
+                            // 原实现 retryCount 永不清零，一场长直播抖 3 次后之后每次断流都直接
+                            // retry_exhausted（换线也不重置），表现为"直播还在却不再录制"。
+                            if (task.retryCount != 0) task.retryCount = 0
                             stopWatch.add(read)
                             // 边录边播：有本地收听(在线听直播)时把同块数据推给本地流代理，不再单独 B 站取流
                             if (LiveStreamProxy.isActive(roomId)) LiveStreamProxy.push(roomId, buf, 0, read)
@@ -808,6 +889,7 @@ object LiveRecorder {
         card.recFile = file
         card.files.add(file)
         card.recMode = "hls"
+        markSegmentOpen(card.roomId)
         saveCoverIfNeeded(card, file)
         Logger.i("Recorder", "[${card.name}] [HLS] 开始录制: $file")
 

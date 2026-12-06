@@ -37,7 +37,8 @@ object Logger {
 
     @Volatile private var appContext: Context? = null
     private val fileLock = Any()
-    private var currentDay = ""
+    /** 跨天检测的当前文件名日期。writer 线程与 CrashHandler.flush 都会读写，必须 volatile。 */
+    @Volatile private var currentDay = ""
 
     /** 初始化文件日志上下文（MainActivity.onCreate 调用；未调用时仅内存日志） */
     fun init(context: Context) {
@@ -115,9 +116,14 @@ object Logger {
     private fun appendBatchToFile(lines: List<LogLine>) {
         val ctx = appContext ?: return
         try {
-            val dir = File(ctx.getExternalFilesDir(null), "logs").apply { mkdirs() }
+            // getExternalFilesDir 在 CE 存储未解锁（开机早期）/SD 卡拔出时返回 null，
+            // 直接 File(null, "logs") 会抛 NPE 并被外层 catch 吞掉 → 日志静默全丢。
+            val baseDir = ctx.getExternalFilesDir(null) ?: ctx.filesDir
+            val dir = File(baseDir, "logs").apply { mkdirs() }
             synchronized(fileLock) {
                 val sb = StringBuilder()
+                // 必须在锁内读取：flush() 与 writer 线程并发时，锁外快照会各自判断"跨天"，
+                // 导致两边都切文件、各自 append，日志文件被交错写坏（崩溃现场最关键的几条恰在此刻）
                 var day = currentDay
                 for (line in lines) {
                     val d = SimpleDateFormat("yyyyMMdd", Locale.CHINA).format(Date(line.time))

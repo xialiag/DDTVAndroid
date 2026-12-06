@@ -33,27 +33,9 @@ object DebugServer {
 
     @Volatile private var server: ServerSocket? = null
     @Volatile private var running = false
-    @Volatile private var activeConns = 0
+    private val activeConns = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var allowLan = false
     private val lock = Any()
-
-    /**
-     * 访问令牌：启动时随机生成，仅打印在日志里。
-     * 无鉴权时，同 WiFi 任意设备可读 /logs?export=1 拿到含 Cookie 的运行日志。
-     */
-    @Volatile var token: String = ""
-
-    private fun genToken(): String {
-        val chars = "abcdefghijkmnpqrstuvwxyz23456789"
-        return (1..12).map { chars[(Math.random() * chars.length).toInt()] }.joinToString("")
-    }
-
-    /** 校验请求是否携带正确令牌（?token=xxx 或 X-Debug-Token 头）；局域网访问强制要求 */
-    private fun authorized(query: String, headers: List<String>): Boolean {
-        if (token.isEmpty()) return true
-        if (query.contains("token=$token")) return true
-        return headers.any { it.startsWith("X-Debug-Token:", ignoreCase = true) && it.substringAfter(':').trim() == token }
-    }
 
     /** 缓存本机局域网 IP（监听前探测一次，供日志/面板/设置卡片显示） */
     @Volatile private var localAddr: String = ""
@@ -99,7 +81,6 @@ object DebugServer {
             if (running) return
             running = true
             this.allowLan = allowLan
-            token = genToken()
             Thread({
                 try {
                     // SO_REUSEADDR：缓解上次进程被杀后端口 TIME_WAIT 残留导致的 EADDRINUSE
@@ -113,17 +94,18 @@ object DebugServer {
                     // 提前探测局域网 IP，启动日志直接给出可访问地址，免去手动查手机 IP
                     val url = accessUrl()
                     val scope = if (allowLan) "同一WiFi电脑/助手访问 $url" else "仅本机可访问(如需局域网访问请在设置页开启)"
-                    Logger.i("Debug", "调试服务器已启动: 端口 $PORT（$scope ；访问令牌 token=$token）")
+                    Logger.i("Debug", "调试服务器已启动: 端口 $PORT（$scope）")
                     while (running) {
                         val sock = server?.accept() ?: break
-                        if (activeConns >= MAX_CONNECTIONS) {
+                        // incrementAndGet 后判断再回滚：@Volatile + 先判断后自增在并发下会超限
+                        if (activeConns.incrementAndGet() > MAX_CONNECTIONS) {
+                            activeConns.decrementAndGet()
                             try { sock.close() } catch (_: Exception) {}
                             continue
                         }
-                        activeConns++
                         Thread({
                             try { handle(sock) } finally {
-                                activeConns--
+                                activeConns.decrementAndGet()
                                 try { sock.close() } catch (_: Exception) {}
                             }
                         }, "DebugConn").apply { isDaemon = true; start() }
@@ -148,23 +130,11 @@ object DebugServer {
     private fun handle(sock: java.net.Socket) {
         try {
             sock.soTimeout = 30_000
-            val reader = sock.getInputStream().bufferedReader(Charsets.UTF_8)
-            val line = reader.readLine() ?: return
+            val line = sock.getInputStream().bufferedReader(Charsets.UTF_8).readLine() ?: return
             val parts = line.split(" ")
             val path = parts.getOrNull(1) ?: "/"
             val query = path.substringAfter('?', "")
             val route = path.substringBefore('?')
-            // 读取头部（最多 20 行），用于 X-Debug-Token 校验；顺带找 Origin 判断是否本机页面自身请求
-            val headers = ArrayList<String>()
-            while (headers.size < 20) {
-                val h = reader.readLine() ?: break
-                if (h.isEmpty()) break
-                headers.add(h)
-            }
-            if (!authorized(query, headers)) {
-                respond(sock, "403 需要访问令牌：在 App 日志中查看 token，或在 URL 加 ?token=xxx", "text/plain", 403)
-                return
-            }
 
             when {
                 route == "/stream" -> sseLoop(sock)
@@ -431,8 +401,6 @@ object DebugServer {
     // ===== HTML 实时面板 =====
 
     private fun statusHtml(): String {
-        val tk = token
-        val qs = if (tk.isEmpty()) "" else "?token=$tk"
         return ("""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>DDTV 实时调试面板</title>
@@ -473,9 +441,7 @@ a{color:#FB7299}
 <div style="margin-top:8px"><button class="btn" onclick="clearLogs()">清空日志</button> <a class="btn" href="__LOGEXPORT__">下载日志</a></div>
 <script>
 let logSeq = 0, logBox, first = true;
-// 访问令牌由服务端注入：所有请求都必须带 token，否则 403
-const TK = '${'\$'}TOKEN_PLACEHOLDER';
-function q(p){ return p + (p.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TK); }
+function q(p){ return p; }
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function stateHtml(s){
   const acc = a => a&&a.logged ? '<span class="ok">'+esc(a.uname)+' (UID '+a.uid+')</span>' : '<span class="off">未登录</span>';
@@ -563,12 +529,11 @@ setInterval(pollState, 2000); setInterval(pollLogs, 2000); setInterval(pollCrash
 pollState(); pollLogs(); pollCrash();
 </script>
 </body></html>""")
-            .replace("__JSON__", "/json$qs")
-            .replace("__LOGS0__", "/logs?after=0&token=$tk")
-            .replace("__LOGS__", "/logs$qs")
-            .replace("__LOGEXPORT__", "/logs?export=1&token=$tk")
-            .replace("__CRASH__", "/crash$qs")
-            .replace("__STATS__", "/stats$qs")
-            .replace("${'$'}TOKEN_PLACEHOLDER", tk)
+            .replace("__JSON__", "/json")
+            .replace("__LOGS0__", "/logs?after=0")
+            .replace("__LOGS__", "/logs")
+            .replace("__LOGEXPORT__", "/logs?export=1")
+            .replace("__CRASH__", "/crash")
+            .replace("__STATS__", "/stats")
     }
 }

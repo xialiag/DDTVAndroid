@@ -410,6 +410,10 @@ object RoomManager {
     fun migratePlaceholderFolder(card: RoomCard, force: Boolean = false) {
         val root = outputDir
         if (!root.isDirectory) return
+        // 守卫改为"是否仍有打开的分段文件"：force=true 只表示"可跨段迁移"，
+        // 不能绕过句柄检查。否则 rename 走目录后，正在写的句柄仍指向旧 inode，
+        // 段收尾时路径已不存在 → 整段录制丢失（fixFlvTail/阈值/音频提取全部跳过）。
+        if (LiveRecorder.hasOpenSegment(card.roomId)) return
         if (!force && LiveRecorder.isRecording(card.roomId)) return
         val name = card.name.trim()
         if (name.isEmpty() || name.startsWith("房间 ") || name.startsWith("Room")) {

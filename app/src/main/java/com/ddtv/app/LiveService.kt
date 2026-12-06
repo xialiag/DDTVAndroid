@@ -47,6 +47,13 @@ class LiveService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // 用户已主动退出时绝不再复活：START_STICKY 会让系统在进程被杀后重建服务，
+        // 若不拦这里，会出现"已退出但仍有前台服务在跑"（无通知控制、耗电、无法关闭）。
+        if (com.ddtv.app.core.KeepAlive.isExited(this)) {
+            Logger.i("Service", "用户已退出，服务不再启动")
+            stopSelf()
+            return
+        }
         running = true
         createChannel()
         RoomManager.addListener(serviceRoomListener)
