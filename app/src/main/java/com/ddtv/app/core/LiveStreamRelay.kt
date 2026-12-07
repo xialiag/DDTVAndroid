@@ -1,0 +1,310 @@
+package com.ddtv.app.core
+
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * 边录边播：把录制线程写入磁盘的同一条 FLV 流，实时中继给本地播放器。
+ *
+ * 设计要点：
+ * 1. **录制侧绝不阻塞**：录制读流线程每读到一块就 [feed]，内部只做「拷贝 + 入队」；
+ *    队列超限丢弃最旧数据，播放端自行追赶，永不反压录制。
+ * 2. **保留 FLV 头**：缓存本段首个数据块的 FLV 头（9 字节 + prevTagSize0），
+ *    播放端接入时先补发头，保证解码器可初始化。
+ * 3. **关键帧对齐**：接入时从「最近一个视频关键帧 tag 的起始偏移」开始吐数据，
+ *    否则 ExoPlayer 会黑屏或直接报错。用单调游标增量解析，只扫新到的字节。
+ * 4. **绝对偏移寻址**：缓冲用 [startAbs, endAbs) 的滚动窗口，出队只移动 startAbs，
+ *    读取按绝对偏移切片，避免每次全量拼接。
+ *
+ * 仅支持 FLV(http_stream) 形态；HLS 是分片+init segment，无法按字节流直吐。
+ */
+object LiveStreamRelay {
+
+    /**
+     * 单房间缓冲上限（约 40 秒 @1.2Mbps）。
+     * 太小：监听刚点下、播放器还没连上就丢掉首包 → 要等下一个关键帧；
+     * 太大：多房间同时录制会显著抬升内存（每个房间独立缓冲）。
+     */
+    private const val MAX_BUFFER_BYTES = 6 * 1024 * 1024
+
+    class RoomStream {
+        /** 有序块 + 各块起始绝对偏移 */
+        val chunks = ArrayDeque<ByteArray>()
+        val chunkStarts = ArrayDeque<Long>()
+        var startAbs = 0L      // 缓冲中最早字节的绝对偏移
+        var endAbs = 0L        // 已写入的绝对偏移（下一个字节的位置）
+
+        var flvHeader: ByteArray? = null
+        /** AVC sequence header（SPS/PPS）的完整 tag 字节：解码器必须先拿到才能解任何帧 */
+        var avcSeqTag: ByteArray? = null
+        /** AAC sequence header（AudioSpecificConfig）：音频解码同样需要，否则 ExoPlayer 抛 NPE */
+        var aacSeqTag: ByteArray? = null
+        /** 活跃读者：既用于"不淘汰仍被读取的数据"，也用于判断房间是否还需保留缓冲 */
+        val activeReaders = java.util.concurrent.CopyOnWriteArrayList<Reader>()
+
+        /** 增量解析游标（绝对偏移），只前进不后退 */
+        var parsePos = 0L
+        /** 最近一个关键帧 tag 的起始绝对偏移，-1 = 尚未遇到 */
+        var lastKeyframeAbs = -1L
+
+        /** 解析用的尾部残留（跨块的不完整 tag） */
+        var pending = ByteArray(0)
+        var pendingAbs = 0L
+    }
+
+    private val rooms = ConcurrentHashMap<Long, RoomStream>()
+    private val lock = Any()
+
+    fun begin(roomId: Long) {
+        synchronized(lock) { rooms.getOrPut(roomId) { RoomStream() } }
+    }
+
+    fun end(roomId: Long) {
+        synchronized(lock) {
+            val s = rooms[roomId] ?: return
+            if (s.activeReaders.isEmpty()) rooms.remove(roomId)
+            else s.chunks.clear().also { s.chunkStarts.clear() }
+        }
+    }
+
+    fun hasData(roomId: Long): Boolean = rooms.containsKey(roomId)
+
+    /**
+     * 录制侧热路径：投递刚写入文件的同一批字节。
+     * 无播放端时直接返回（不缓冲，避免白占内存）。
+     */
+    fun feed(roomId: Long, buf: ByteArray, off: Int, len: Int) {
+        if (len <= 0) return
+        val s = rooms[roomId] ?: return
+        // 注意：不能因为 "暂时没有读者" 就不缓冲。
+        // 边录边听是"先点收听、播放器再连"的时序，若只在有读者时缓冲，
+        // 播放端 attach 时缓冲区是空的 → 只能从下一块开始，首包要等关键帧（数秒无反应）。
+        // 这里始终保留最近 MAX_BUFFER_BYTES，房间级上限由淘汰保证；停止录制时 end() 释放。
+        val copy = ByteArray(len)
+        System.arraycopy(buf, off, copy, 0, len)
+        synchronized(lock) {
+            if (s.flvHeader == null && len >= 13 &&
+                copy[0] == 'F'.code.toByte() && copy[1] == 'L'.code.toByte() && copy[2] == 'V'.code.toByte()) {
+                s.flvHeader = copy.copyOf(13)
+            }
+            // 注意顺序：fresh 的绝对起点必须先取（= 当前 endAbs），再累加 endAbs，
+            // 否则解析出的关键帧偏移会全部错位（单测已覆盖 byte-by-byte / 跨块 / 单块三种情况）
+            val freshAbs = s.endAbs
+            s.chunks.addLast(copy)
+            s.chunkStarts.addLast(freshAbs)
+            s.endAbs = freshAbs + len
+            // 淘汰到上限；若已有更近的关键帧，也可以把关键帧之前的数据一起丢
+            // （播放端只会从最近关键帧开始播放，更早的数据永远用不到）
+            while (s.chunks.size > 1) {
+                val firstSize = s.chunks.first().size
+                val firstEnd = s.startAbs + firstSize
+                val overSize = s.endAbs - s.startAbs > MAX_BUFFER_BYTES
+                // 关键帧之前的整块可以安全丢弃（播放端永远从关键帧起播）；
+                // 但**绝不能**丢到关键帧本身之后，否则残留窗口里没有可起播的起点。
+                // 只按容量淘汰；不再"因为出现更新的关键帧就丢弃旧数据"——
+                // 那样会让正在缓冲的读者（ExoPlayer 会预读几十秒）突然落后，频繁断连重连。
+                val minReaderOffset = s.activeReaders.minOfOrNull { it.offset } ?: Long.MAX_VALUE
+                // 仍被读者需要的字节绝不丢弃：否则该读者读到"空洞"，FLV tag 链断裂
+                val neededByReader = firstEnd > minReaderOffset
+                // 读者卡死时不能让缓冲无限增长：超过硬上限就放弃保护该读者，
+                // 让它在下一次 poll 时被判定"落后"并重连。
+                val hardCap = MAX_BUFFER_BYTES * 2
+                val beyondHardCap = s.endAbs - s.startAbs > hardCap
+                if (!overSize || (neededByReader && !beyondHardCap)) break
+                s.startAbs += firstSize
+                s.chunks.removeFirst()
+                s.chunkStarts.removeFirst()
+            }
+            // 若缓冲已不含任何关键帧（关键帧被大小上限淘汰出去），
+            // 则新播放端只能从 startAbs 起播——此时把 lastKeyframeAbs 归位，
+            // 避免 attach 到一个已不在窗口内的偏移（会得到空切片）
+            if (s.lastKeyframeAbs >= 0 && s.lastKeyframeAbs < s.startAbs) {
+                s.lastKeyframeAbs = -1
+            }
+            parseTags(s, copy, freshAbs)
+        }
+    }
+
+    /** 增量解析 FLV tag，记录最近关键帧的绝对偏移 */
+    private fun parseTags(s: RoomStream, fresh: ByteArray, freshAbs: Long) {
+        // 拼上上一轮未解析完的残留
+        val data: ByteArray
+        val baseAbs: Long
+        if (s.pending.isNotEmpty()) {
+            data = ByteArray(s.pending.size + fresh.size)
+            System.arraycopy(s.pending, 0, data, 0, s.pending.size)
+            System.arraycopy(fresh, 0, data, s.pending.size, fresh.size)
+            baseAbs = s.pendingAbs
+        } else {
+            data = fresh
+            baseAbs = freshAbs
+        }
+        var pos = 0
+        // 流首部的 FLV 头（9 字节 header + 4 字节 prevTagSize0）不是 tag，
+        // 若不跳过，"F"(0x46) 处 type 判定失败会逐字节扫，导致后续 tag 全部错位、关键帧识别不到
+        if (baseAbs == 0L && data.size >= 13 &&
+            data[0] == 'F'.code.toByte() && data[1] == 'L'.code.toByte() && data[2] == 'V'.code.toByte()) {
+            pos = 13
+        }
+        while (pos + 11 <= data.size) {
+            val type = data[pos].toInt() and 0x1F
+            if (type != 8 && type != 9 && type != 18) { pos++; continue }
+            val size = ((data[pos + 1].toInt() and 0xFF) shl 16) or
+                    ((data[pos + 2].toInt() and 0xFF) shl 8) or
+                    (data[pos + 3].toInt() and 0xFF)
+            val tagEnd = pos + 11 + size + 4
+            if (tagEnd > data.size) break   // 数据未到齐，留到下一轮
+            if (type == 8 && size >= 2) {
+                // 音频 tag：[0] 高4位=SoundFormat(10=AAC)，[1]=AACPacketType(0=sequence header)
+                val soundFormat = (data[pos + 11].toInt() and 0xF0) shr 4
+                val aacPacketType = data[pos + 12].toInt() and 0xFF
+                if (soundFormat == 10 && aacPacketType == 0) {
+                    s.aacSeqTag = data.copyOfRange(pos, tagEnd)
+                }
+            }
+            if (type == 9 && size >= 2) {
+                // 视频 tag 首字节高 4 位 = 帧类型，1 = 关键帧
+                val frameType = (data[pos + 11].toInt() and 0xF0) shr 4
+                // 第二字节 = AVCPacketType：0 = sequence header（SPS/PPS），1 = NALU
+                val avcPacketType = data[pos + 12].toInt() and 0xFF
+                if (avcPacketType == 0) {
+                    // 保存整条 tag（含 11 字节 tag 头 + payload + 4 字节 prevTagSize），
+                    // 播放端起播前必须先补发它，否则解码器报 "No start code is found"
+                    s.avcSeqTag = data.copyOfRange(pos, tagEnd)
+                } else if (frameType == 1) {
+                    s.lastKeyframeAbs = baseAbs + pos
+                }
+            }
+            pos = tagEnd
+        }
+        // 保存未解析完的尾部
+        if (pos < data.size) {
+            s.pending = data.copyOfRange(pos, data.size)
+            s.pendingAbs = baseAbs + pos
+        } else {
+            s.pending = ByteArray(0)
+            s.pendingAbs = baseAbs + pos
+        }
+    }
+
+    /** 按绝对偏移切片（仅在 [startAbs, endAbs) 内） */
+    private fun slice(s: RoomStream, fromAbs: Long): ByteArray {
+        val from = fromAbs.coerceAtLeast(s.startAbs).coerceAtMost(s.endAbs)
+        if (from >= s.endAbs) return ByteArray(0)
+        val out = ByteArrayOutputStream((s.endAbs - from).toInt().coerceAtMost(1 shl 20))
+        var idx = 0
+        var chunkStart = s.startAbs
+        // 跳过不含 from 的块
+        for (i in s.chunkStarts.indices) {
+            chunkStart = s.chunkStarts.elementAt(i)
+            if (chunkStart + s.chunks.elementAt(i).size > from) { idx = i; break }
+        }
+        var skip = (from - chunkStart).coerceAtLeast(0).toInt()
+        for (i in idx until s.chunks.size) {
+            val c = s.chunks.elementAt(i)
+            val start = if (i == idx) skip else 0
+            if (start < c.size) out.write(c, start, c.size - start)
+        }
+        return out.toByteArray()
+    }
+
+    /** 播放端游标 */
+    class Reader(val roomId: Long, var offset: Long)
+
+    /** 播放端接入：返回「FLV 头 + 关键帧窗口」，并登记到 activeReaders */
+    fun attach(roomId: Long): Pair<Reader, ByteArray>? {
+        val s = rooms[roomId] ?: return null
+        synchronized(lock) {
+
+            // 起点必须在当前窗口内：关键帧若被淘汰则从头起播（此时 lastKeyframeAbs 已归位为 -1，
+            // 但保险起见再夹紧一次，避免 attach 到已不存在的偏移 → 空切片 + 解码器噪声）
+            val fromAbs = if (s.lastKeyframeAbs >= 0) {
+                s.lastKeyframeAbs.coerceAtLeast(s.startAbs)
+            } else s.startAbs
+            val body = slice(s, fromAbs)
+            val out = ByteArrayOutputStream(body.size + 13 + 64)
+            s.flvHeader?.let { out.write(it) }
+            // SPS/PPS 必须紧跟 FLV 头：H.264 解码器在解第一个关键帧前需要它。
+            // 关键帧对齐只保证"从关键帧 tag 起播"，但 sequence header 是独立 tag，
+            // 若它在窗口之外被淘汰，播放器会直接报 Source error / No start code。
+            // AVC sequence header 是从流里抓的旧 tag，它的时间戳可能是很久以前（实测差 2 小时）。
+            // 若原样补发，播放器时间轴会跳变（FLV ts 乱序）→ 解码失败。
+            // 因此把它的时间戳重写为"首个可播放 tag 的时间戳"，保证时间轴单调。
+            s.avcSeqTag?.let { seqTag ->
+                val rewritten = seqTag.copyOf()
+                val baseTs = firstTagTimestamp(s, fromAbs)
+                if (rewritten.size >= 11 && baseTs >= 0) {
+                    // FLV tag header: [0]=type/flags, [1..3]=dataSize, [4..6]=ts低24位, [7]=ts高8位
+                    rewritten[4] = ((baseTs shr 16) and 0xFF).toByte()
+                    rewritten[5] = ((baseTs shr 8) and 0xFF).toByte()
+                    rewritten[6] = (baseTs and 0xFF).toByte()
+                    rewritten[7] = ((baseTs shr 24) and 0xFF).toByte()
+                }
+                out.write(rewritten)
+            }
+            // AAC sequence header（AudioSpecificConfig）同样要补，且时间戳对齐首个可播放 tag。
+            // 缺它时 FlvExtractor 的 AudioTagPayloadReader 拿不到格式 → SampleQueue NPE。
+            s.aacSeqTag?.let { seqTag ->
+                val rewritten = seqTag.copyOf()
+                val baseTs = firstTagTimestamp(s, fromAbs)
+                if (rewritten.size >= 11 && baseTs >= 0) {
+                    rewritten[4] = ((baseTs shr 16) and 0xFF).toByte()
+                    rewritten[5] = ((baseTs shr 8) and 0xFF).toByte()
+                    rewritten[6] = (baseTs and 0xFF).toByte()
+                    rewritten[7] = ((baseTs shr 24) and 0xFF).toByte()
+                }
+                out.write(rewritten)
+            }
+            out.write(body)
+            val r = Reader(roomId, s.endAbs)
+            s.activeReaders.add(r)
+            return r to out.toByteArray()
+        }
+    }
+
+    /** 读取 [fromAbs] 处 FLV tag 的时间戳（毫秒）；读不到返回 -1 */
+    private fun firstTagTimestamp(s: RoomStream, fromAbs: Long): Long {
+        return try {
+            val head = slice(s, fromAbs)
+            if (head.size < 11) return -1
+            val lo = (head[4].toLong() and 0xFF) shl 16 or
+                    ((head[5].toLong() and 0xFF) shl 8) or
+                    (head[6].toLong() and 0xFF)
+            val hi = (head[7].toLong() and 0xFF) shl 24
+            lo or hi
+        } catch (_: Exception) { -1 }
+    }
+
+    fun detach(reader: Reader) {
+        val roomId = reader.roomId
+        synchronized(lock) {
+            val s = rooms[roomId] ?: return
+            s.activeReaders.remove(reader)
+            if (s.activeReaders.isEmpty() && !LiveRecorder.isRecordingRoom(roomId)) rooms.remove(roomId)
+        }
+    }
+
+    /**
+     * 播放端轮询新数据；无新数据返回空数组。
+     *
+     * 关键：若读者落后于缓冲窗口（被淘汰的数据已不存在），**不能静默跳过**——
+     * 跳过会让 FLV tag 链出现空洞，解码器报 "Invalid NAL unit size" / "Packet mismatch"。
+     * 此时返回 [RESYNC] 标记，让上层断开并重新 attach（从新关键帧重新起播）。
+     */
+    fun poll(r: Reader): ByteArray? {
+        val s = rooms[r.roomId] ?: return ByteArray(0)
+        synchronized(lock) {
+            if (r.offset < s.startAbs) {
+                // 读者落后太多：要读的数据已被淘汰。直接跳过会在 FLV tag 链中留下空洞，
+                // 解码器报 "Invalid NAL unit size"/"Packet mismatch" → 画面卡死。
+                // 返回 null 让调用方断开并重新 attach（从新关键帧重新起播）。
+                Logger.w("LivePlay", "读者落后缓冲窗口（${s.startAbs - r.offset} 字节），触发重连")
+                return null
+            }
+            if (r.offset >= s.endAbs) return ByteArray(0)
+            val data = slice(s, r.offset)
+            r.offset = s.endAbs
+            return data
+        }
+    }
+}

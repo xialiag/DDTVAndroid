@@ -1284,6 +1284,15 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
                     val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
                     pm.isIgnoringBatteryOptimizations(context.packageName)
                 }
+                // 后台限制检测：RESTRICTED(45)/后者在 MIUI 上表现为"受限"，系统会主动清理与限制网络
+                "standby" -> {
+                    if (android.os.Build.VERSION.SDK_INT >= 28) {
+                        val us = context.getSystemService(android.content.Context.USAGE_STATS_SERVICE)
+                                as? android.app.usage.UsageStatsManager
+                        val bucket = us?.appStandbyBucket ?: 10  // 10=ACTIVE 兜底视为正常
+                        bucket != 45 && bucket != 5
+                    } else true
+                }
                 else -> false
             }
         } catch (_: Exception) { false }

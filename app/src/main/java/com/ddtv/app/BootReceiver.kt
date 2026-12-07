@@ -31,8 +31,10 @@ class BootReceiver : BroadcastReceiver() {
             Logger.i("Boot", "开机自启: 已拉起 LiveService")
         } catch (e: Exception) {
             // Android 12+ 后台启动 FGS 可能抛 ForegroundServiceStartNotAllowedException；
-            // 部分 ROM 的 boot 广播被后台限制。记录并放弃，用户手动打开 App 后 LiveService 会正常启动。
+            // 部分 ROM 的 boot 广播被后台限制。此时至少注册 JobScheduler 兜底，
+            // 避免"开机失败后再也不会拉起"（下次系统调度周期内仍会恢复）。
             try { Logger.e("Boot", "开机自启失败: ${e.message}") } catch (_: Exception) {}
+            try { com.ddtv.app.core.KeepAlive.schedule(context) } catch (_: Exception) {}
         }
     }
 }

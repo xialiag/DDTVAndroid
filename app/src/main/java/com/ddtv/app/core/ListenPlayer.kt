@@ -62,6 +62,23 @@ object ListenPlayer {
         }
         val s = ++seq
         releasePlayer()
+        // 边录边听：该房间正在录制时，直接复用录制流（本地中继），
+        // 不再向 B 站单独取流 —— 省一次风控请求、省带宽，且与录制内容完全同步。
+        // 注意：relay 只在"已有读者"时才缓冲（省内存），因此这里不能判 hasData，
+        // 只需确认正在录制且当前是 FLV 形态（relay 只支持 FLV 字节流）。
+        if (LiveRecorder.isRecordingRoom(roomId) && LiveRecorder.isFlvRecording(roomId)) {
+            Thread({
+                val url = try {
+                    LiveStreamServer.urlFor(roomId)
+                } catch (e: Exception) {
+                    if (s == seq) finishError(roomId, "启动本地播放端点失败: ${e.message}")
+                    return@Thread
+                }
+                Logger.i("Listen", "[player] room=$roomId 复用录制流: $url")
+                mainHandler.post { if (s == seq) prepareAndPlay(roomId, s, url, isHls = false, isPcdn = false) }
+            }, "ListenRelay").apply { isDaemon = true; start() }
+            return
+        }
         val qn = RoomManager.getRoom(roomId)?.quality ?: 150
         Thread({
             try {

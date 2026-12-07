@@ -1554,6 +1554,9 @@ function renderSettings() {
       <div class="sw-right"><span class="perm-state" id="permBattery">…</span>
       <button class="btn btn-sec btn-sm" onclick="requestPerm('battery')">授权</button></div></div>
     <h2>保活</h2>
+    <div class="switch-row"><div class="sw-text"><div class="sw-label">后台运行限制</div><div class="sw-desc">系统若把本应用加入"受限"名单，会在后台杀掉进程导致录制中断/界面显示 0 个房间。显示"受限"时请点右侧去解除</div></div>
+      <div class="sw-right"><span class="perm-state" id="permStandby">…</span>
+      <button class="btn btn-sec btn-sm" onclick="openAppBackgroundSettings()">去设置</button></div></div>
     <div class="switch-row"><div class="sw-text"><div class="sw-label">开机自启</div><div class="sw-desc">手机重启后自动恢复直播监控后台服务</div></div>
       <label class="switch"><input type="checkbox" id="setAutoStart" onchange="saveSettings()"><span class="slider"></span></label></div>
     <div class="switch-row"><div class="sw-text"><div class="sw-label">屏幕常亮</div><div class="sw-desc">保持屏幕常亮,方便查看录制/弹幕状态</div></div>
@@ -1735,12 +1738,16 @@ function requestPerm(type) {
   setTimeout(refreshPermStatus, 1500);  // 从系统授权页回来后刷新状态
 }
 function refreshPermStatus() {
-  ['notification','storage','battery'].forEach(t => {
+  ['notification','storage','battery','standby'].forEach(t => {
     const el = $('#perm' + t[0].toUpperCase() + t.slice(1));
     if (!el) return;
     try {
       const r = JSON.parse(AndroidBridge.getPermissionStatus(t));
-      el.textContent = r.granted ? '已开启' : '未开启';
+      if (t === 'standby') {
+        el.textContent = r.granted ? '正常' : '受限';
+      } else {
+        el.textContent = r.granted ? '已开启' : '未开启';
+      }
       el.className = 'perm-state ' + (r.granted ? 'on' : 'off');
     } catch(e) { el.textContent = '未知'; }
   });

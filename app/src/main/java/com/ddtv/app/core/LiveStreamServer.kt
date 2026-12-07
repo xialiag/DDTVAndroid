@@ -1,0 +1,196 @@
+package com.ddtv.app.core
+
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+
+/**
+ * 边录边播的本地 HTTP 端点：`http://127.0.0.1:<port>/live?roomId=<id>`
+ *
+ * 只监听回环，不对局域网暴露（这是播放器内部通道，不是调试接口）。
+ * 响应为 `video/x-flv` 的**持久 chunked 流**：持续从 [LiveStreamRelay] 拉新数据写出。
+ */
+object LiveStreamServer {
+
+    @Volatile private var server: ServerSocket? = null
+    @Volatile private var running = false
+    private val activeConns = java.util.concurrent.atomic.AtomicInteger(0)
+    /** 连接全部断开后多久自动关闭端口（重连窗口内保持可用，避免频繁起停） */
+    private const val IDLE_CLOSE_MS = 60_000L
+    @Volatile var port: Int = 0
+        private set
+    @Volatile private var idleSince = 0L
+
+    /** 单连接最长存活（防止僵尸连接堆积） */
+    private const val MAX_CONN_MS = 6 * 3600 * 1000L
+    /** 无数据时的轮询间隔 */
+    private const val POLL_MS = 40L
+    /**
+     * 首包等待：录制刚开始、还没写满一个关键帧时，播放端会先等到有数据再吐。
+     * 超过该时间仍无数据则返回 503，让播放器快速失败重试而不是永远挂着。
+     */
+    private const val FIRST_DATA_TIMEOUT_MS = 8000L
+
+    fun ensureStarted(): Int = synchronized(this) {
+        if (running && port > 0) return port
+        val ss = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        port = ss.localPort
+        server = ss
+        running = true
+        Thread({
+            while (running) {
+                val sock = try { ss.accept() } catch (_: Exception) { break }
+                activeConns.incrementAndGet()
+                Thread({
+                    try { handle(sock) } finally { activeConns.decrementAndGet() }
+                }, "LiveStreamConn").apply { isDaemon = true; start() }
+            }
+        }, "LiveStreamServer").apply { isDaemon = true; start() }
+        // 空闲自关：收听完 60s 内无连接就释放端口（下次 urlFor 会重新拉起）
+        Thread({
+            while (running) {
+                try { Thread.sleep(15_000) } catch (_: InterruptedException) { break }
+                if (running && activeConns.get() == 0) {
+                    idleSince = if (idleSince == 0L) System.currentTimeMillis() else idleSince
+                    if (System.currentTimeMillis() - idleSince >= IDLE_CLOSE_MS) {
+                        Logger.i("LivePlay", "本地端点空闲超时，关闭端口")
+                        stop()
+                        break
+                    }
+                } else {
+                    idleSince = 0L
+                }
+            }
+        }, "LiveStreamIdle").apply { isDaemon = true; start() }
+        Logger.i("LivePlay", "边录边播本地端点已启动: http://127.0.0.1:$port/live")
+        port
+    }
+
+    fun stop() {
+        running = false
+        try { server?.close() } catch (_: Exception) {}
+        server = null
+        port = 0
+    }
+
+    /** 播放地址 */
+    fun urlFor(roomId: Long): String = "http://127.0.0.1:${ensureStarted()}/live?roomId=$roomId"
+
+    private fun handle(sock: Socket) {
+        var reader: LiveStreamRelay.Reader? = null
+        try {
+            sock.soTimeout = 30_000
+            val head = readRequestHead(sock) ?: return
+            val firstLine = head.lineSequence().firstOrNull() ?: return
+            val path = firstLine.split(" ").getOrNull(1) ?: "/"
+            if (!path.startsWith("/live")) {
+                respondError(sock, 404, "not found")
+                return
+            }
+            val roomId = path.substringAfter("roomId=", "").substringBefore('&').toLongOrNull() ?: 0L
+            if (roomId <= 0L) { respondError(sock, 400, "roomId required"); return }
+
+            val attached = waitForStream(roomId)
+            if (attached == null) { respondError(sock, 503, "该房间当前无录制流"); return }
+            reader = attached.first
+            val initial = attached.second
+
+            val out = sock.getOutputStream()
+            // 无 Content-Length：持续输出，用 connection close 界定结束
+            out.write((
+                "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: video/x-flv\r\n" +
+                "Cache-Control: no-store\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "Connection: close\r\n" +
+                "Access-Control-Allow-Origin: *\r\n\r\n").toByteArray(Charsets.UTF_8))
+            writeChunk(out, initial)
+            out.flush()
+
+            val deadline = System.currentTimeMillis() + MAX_CONN_MS
+            while (running && !sock.isClosed && System.currentTimeMillis() < deadline) {
+                val data = LiveStreamRelay.poll(reader)
+                if (data == null) {
+                    // 读者落后于缓冲窗口：主动断开，让播放器重连并从新关键帧起播
+                    Logger.w("LivePlay", "缓冲区已淘汰该读者的数据，断开以便重连")
+                    break
+                }
+                if (data.isNotEmpty()) {
+                    writeChunk(out, data)
+                    out.flush()
+                } else {
+                    // 录制已结束且没有新数据 → 收尾
+                    if (!LiveStreamRelay.hasData(roomId) && !LiveRecorder.isRecordingRoom(roomId)) break
+                    Thread.sleep(POLL_MS)
+                }
+            }
+        } catch (_: Exception) {
+            // 客户端断开/超时：正常路径
+        } finally {
+            reader?.let { LiveStreamRelay.detach(it) }
+            try { sock.close() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * 写一个 chunked 分块：`<hex 长度>\r\n<data>\r\n`。
+     * 必须用 chunked：HTTP/1.1 响应既无 Content-Length 又无 Transfer-Encoding 是非法响应，
+     * ExoPlayer/OkHttp 解析长度时会在 Loader 内抛 NullPointerException。
+     */
+    private fun writeChunk(out: java.io.OutputStream, data: ByteArray) {
+        if (data.isEmpty()) return
+        out.write(java.lang.Long.toHexString(data.size.toLong()).toByteArray(Charsets.US_ASCII))
+        out.write(CRLF)
+        out.write(data)
+        out.write(CRLF)
+    }
+
+    private val CRLF = "\r\n".toByteArray(Charsets.US_ASCII)
+
+    /**
+     * 等到该房间确实有可播放数据（或超时）。
+     * 必须等到 endAbs > 0：relay 只在有读者后才开始缓冲，过早 attach 会拿到空 body，
+     * ExoPlayer 首包等不到会在 readTimeout 后重试（表现为"点了没反应，十几秒后才出声"）。
+     */
+    private fun waitForStream(roomId: Long): Pair<LiveStreamRelay.Reader, ByteArray>? {
+        val deadline = System.currentTimeMillis() + FIRST_DATA_TIMEOUT_MS
+        while (running && System.currentTimeMillis() < deadline) {
+            if (!LiveRecorder.isRecordingRoom(roomId)) {
+                // 录制已停：如果还有残留缓冲就吐完，否则直接失败
+                if (!LiveStreamRelay.hasData(roomId)) return null
+            }
+            val attached = LiveStreamRelay.attach(roomId)
+            if (attached != null) {
+                if (attached.second.isNotEmpty()) return attached
+                // 空初始体：退回读者计数，等有数据再试，避免占用配额
+                LiveStreamRelay.detach(attached.first)
+            }
+            Thread.sleep(100)
+        }
+        return null
+    }
+
+    private fun readRequestHead(sock: Socket): String? {
+        val reader = sock.getInputStream().bufferedReader(Charsets.UTF_8)
+        val sb = StringBuilder()
+        var lines = 0
+        while (lines < 40) {
+            val l = reader.readLine() ?: break
+            if (l.isEmpty()) break
+            sb.append(l).append('\n')
+            lines++
+        }
+        return if (sb.isEmpty()) null else sb.toString()
+    }
+
+    private fun respondError(sock: Socket, code: Int, msg: String) {
+        try {
+            val body = msg.toByteArray(Charsets.UTF_8)
+            sock.getOutputStream().use { out ->
+                out.write(("HTTP/1.1 $code Error\r\nContent-Type: text/plain; charset=utf-8\r\n" +
+                        "Content-Length: ${body.size}\r\nConnection: close\r\n\r\n").toByteArray(Charsets.UTF_8))
+                out.write(body)
+            }
+        } catch (_: Exception) {}
+    }
+}
