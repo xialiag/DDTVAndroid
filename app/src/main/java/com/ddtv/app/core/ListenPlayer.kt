@@ -168,6 +168,12 @@ object ListenPlayer {
                         val detail = "code=${error.errorCode} msg=${error.message ?: ""} cause=${error.cause?.javaClass?.simpleName}:${error.cause?.message ?: ""}"
                         Logger.e("Listen", "[player] 播放错误: $detail")
                         if (s != seq) return
+                        // 复用录制流且录制已结束 → 不再重连（否则会空等 readTimeout 后反复失败）
+                        if (LiveStreamRelay.isEnded(roomId) && !LiveRecorder.isRecordingRoom(roomId)) {
+                            notify(roomId, false, "录制已结束，收听结束")
+                            releaseAndClear()
+                            return
+                        }
                         if (reconnectCount < 2) {
                             reconnectCount++
                             Logger.w("Listen", "[player] 第 $reconnectCount/2 次重连…")

@@ -41,6 +41,8 @@ object LiveStreamRelay {
         var aacSeqTag: ByteArray? = null
         /** 活跃读者：既用于"不淘汰仍被读取的数据"，也用于判断房间是否还需保留缓冲 */
         val activeReaders = java.util.concurrent.CopyOnWriteArrayList<Reader>()
+        /** 录制已结束：让连接的播放器尽快收尾，而不是干等到 readTimeout */
+        var ended = false
 
         /** 增量解析游标（绝对偏移），只前进不后退 */
         var parsePos = 0L
@@ -62,12 +64,16 @@ object LiveStreamRelay {
     fun end(roomId: Long) {
         synchronized(lock) {
             val s = rooms[roomId] ?: return
+            s.ended = true
             if (s.activeReaders.isEmpty()) rooms.remove(roomId)
             else s.chunks.clear().also { s.chunkStarts.clear() }
         }
     }
 
     fun hasData(roomId: Long): Boolean = rooms.containsKey(roomId)
+
+    /** 录制是否已结束（该房间的流不会再有新数据） */
+    fun isEnded(roomId: Long): Boolean = rooms[roomId]?.ended ?: true
 
     /**
      * 录制侧热路径：投递刚写入文件的同一批字节。

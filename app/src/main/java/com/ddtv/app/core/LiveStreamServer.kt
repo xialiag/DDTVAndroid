@@ -119,11 +119,16 @@ object LiveStreamServer {
                     writeChunk(out, data)
                     out.flush()
                 } else {
-                    // 录制已结束且没有新数据 → 收尾
-                    if (!LiveStreamRelay.hasData(roomId) && !LiveRecorder.isRecordingRoom(roomId)) break
+                    // 录制已结束且无新数据 → 立即收尾（主动发 0-length chunk，
+                    // 避免播放器干等 readTimeout 十几秒才报错重连）
+                    if (LiveStreamRelay.isEnded(roomId) || !LiveRecorder.isRecordingRoom(roomId)) {
+                        Logger.i("LivePlay", "录制已结束，关闭该监听连接 room=$roomId")
+                        break
+                    }
                     Thread.sleep(POLL_MS)
                 }
             }
+            endChunked(out)
         } catch (_: Exception) {
             // 客户端断开/超时：正常路径
         } finally {
@@ -146,6 +151,14 @@ object LiveStreamServer {
     }
 
     private val CRLF = "\r\n".toByteArray(Charsets.US_ASCII)
+
+    /** 正常结束 chunked 流（0 长度块） */
+    private fun endChunked(out: java.io.OutputStream) {
+        try {
+            out.write("0\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            out.flush()
+        } catch (_: Exception) {}
+    }
 
     /**
      * 等到该房间确实有可播放数据（或超时）。
