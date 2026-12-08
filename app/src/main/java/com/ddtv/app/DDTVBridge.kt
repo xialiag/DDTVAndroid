@@ -187,6 +187,13 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
                 mainHandler.post { mainThreadTick = System.currentTimeMillis() }
                 val now = System.currentTimeMillis()
                 val stall = now - mainThreadTick
+                // 后台/息屏时主线程本就停摆，post 不执行会让 stall 累积成分钟级假象
+                // （实测日志里出现 551094ms）。此时不判阻塞、不降载，避免误导排查。
+                if (!appVisible) {
+                    mainBusy = false
+                    mainThreadTick = now   // 重置基准，恢复前台后重新计时
+                    continue
+                }
                 mainBusy = stall > 5000
                 checkJsHealth()
                 if (mainBusy) {
