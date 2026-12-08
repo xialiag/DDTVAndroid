@@ -65,6 +65,11 @@ object ListenPlayer {
         }
         val s = ++seq
         releasePlayer()
+        // 立即回推"连接中"：取流/建播放器可能要几秒，期间前端若停在"切换中…"
+        // 或"已暂停"会让用户以为卡死。这里先给出明确进度。
+        currentRoomId = roomId
+        playing = false
+        notify(roomId, false, "连接中…")
         // 边录边听：该房间正在录制时，直接复用录制流（本地中继），
         // 不再向 B 站单独取流 —— 省一次风控请求、省带宽，且与录制内容完全同步。
         // 注意：relay 只在"已有读者"时才缓冲（省内存），因此这里不能判 hasData，
@@ -259,10 +264,12 @@ object ListenPlayer {
             return
         }
         val p = player
-        if (p != null && (p.playWhenReady || !paused)) {
-            // 播放中/缓冲中 → 暂停(保留房间号)
-            Logger.i("Listen", "[player] 点击暂停(room=$rid)")
-            seq++
+        // 主动暂停过的才算"暂停中"，其余（播放中/缓冲中/仍在连接）都按"活跃"处理。
+        // 原判据 p != null 会把"还在取流、player 尚未创建"误判为暂停中，
+        // 于是点一下变成重新取流（用户感受：卡住、没反应、一直在切换）。
+        if (!paused) {
+            Logger.i("Listen", "[player] 点击暂停(room=$rid, player=${if (p == null) "连接中" else "已就绪"})")
+            seq++              // 作废在途取流/构建
             releasePlayer()
             paused = true
             notify(rid, false, "已暂停")

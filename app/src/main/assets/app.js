@@ -2033,7 +2033,8 @@ function onNativeEvent(evt) {
         const label = evt.label || (evt.active ? (evt.playing ? '正在收听' : '已暂停') : '');
         if (label && label !== prevLabel) {
           state._listenLabel = label;
-          if (label === '缓冲中…') break;   // 缓冲频繁，不打扰
+          // 缓冲/连接属于过程态，频繁变化，不打扰用户
+          if (label === '缓冲中…' || label === '连接中…') break;
           toast(label, /失败|出错|结束/.test(label) ? 'err' : 'ok');
         }
         if (state._detailOpen && state.currentRoom === (evt.roomId||0)) updateRoomDetail(state.currentRoom);
