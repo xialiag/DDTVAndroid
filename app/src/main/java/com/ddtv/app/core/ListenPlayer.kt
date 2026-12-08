@@ -251,7 +251,13 @@ object ListenPlayer {
 
     private fun doToggle() {
         val rid = currentRoomId
-        if (rid == 0L) { Logger.i("Listen", "[player] toggle 未在收听"); return }
+        if (rid == 0L) {
+            // 必须回推状态：前端点击后已把控制条改成"切换中…"，完全依赖事件恢复。
+            // 此处静默 return 会让 UI 永久卡在"切换中…"（用户实测现象）。
+            Logger.i("Listen", "[player] toggle 未在收听，回推空闲状态")
+            notify(0L, false, "")
+            return
+        }
         val p = player
         if (p != null && (p.playWhenReady || !paused)) {
             // 播放中/缓冲中 → 暂停(保留房间号)

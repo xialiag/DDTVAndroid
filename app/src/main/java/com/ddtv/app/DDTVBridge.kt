@@ -416,6 +416,12 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             com.ddtv.app.core.Logger.i("Listen", "[bridge] startListen 未开播拒绝 room=$roomId liveStatus=${card.liveStatus}")
             return """{"code":0,"msg":"房间未开播，无法收听"}"""
         }
+        // 轮播(2) B 站侧 playurl 为空，必然取流失败；提前拒绝并给出明确原因，
+        // 避免"点了听直播 → 一直转圈/切换中 → 才报获取直播流失败"
+        if (card.liveStatus == 2) {
+            com.ddtv.app.core.Logger.i("Listen", "[bridge] startListen 轮播拒绝 room=$roomId")
+            return JSONObject().apply { put("code", 0); put("msg", "主播正在轮播，暂无可收听的声音") }.toString()
+        }
         com.ddtv.app.core.Logger.i("Listen", "[bridge] startListen room=$roomId liveStatus=${card.liveStatus} 录制中=${com.ddtv.app.core.LiveRecorder.isRecordingRoom(roomId)}")
         com.ddtv.app.core.ListenPlayer.start(roomId)
         return """{"code":1,"msg":"正在连接直播…"}"""
@@ -434,8 +440,14 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
 
     /** 切换当前收听的播放/暂停（前端控制器用） */
     @JavascriptInterface
-    fun toggleListenPlay() {
-        com.ddtv.app.core.ListenPlayer.toggle()
+    fun toggleListenPlay(): String {
+        // 返回结果而不是 void：前端需要据此判断失败并恢复控制条
+        return try {
+            com.ddtv.app.core.ListenPlayer.toggle()
+            JSONObject().apply { put("code", 1); put("msg", "ok") }.toString()
+        } catch (e: Exception) {
+            err(e, "切换失败")
+        }
     }
 
     @JavascriptInterface

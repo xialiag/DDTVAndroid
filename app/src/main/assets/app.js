@@ -2258,18 +2258,32 @@ function togglePause() {
   const now = Date.now();
   if (now < _ctlBusyUntil) return;  // 防连点:播放/暂停有延迟,连点会造成状态来回切换
   _ctlBusyUntil = now + 1500;
+  // 恢复控制条：任何路径都必须回到真实状态，否则会永久停在"切换中…"。
+  // 只有 UI 本地改字、却依赖原生事件刷新的写法，在原生侧失败/静默返回时会卡死。
+  const restoreCtl = () => {
+    _ctlBusyUntil = 0;
+    try { syncListenCtl(); } catch (e) {}
+  };
   const ctl = document.querySelector('#tabs .listen-ctl');
   if (ctl) { ctl.innerHTML = '<span class="lc-dot on"></span>切换中…'; ctl.classList.add('busy'); }
+  // 兜底：原生侧若既不发事件也不返回错误，1.2 秒后强制恢复真实状态
+  setTimeout(restoreCtl, 1200);
   try {
     const s = JSON.parse(AndroidBridge.getListenStatus());
     if (s && !s.active) {
-      // 收听服务已停止(播放出错/直播结束)，点击改为重新开始收听
+      // 收听已停止(播放出错/直播结束/该房间无可播放流)，点击改为重新开始收听。
+      // 注意：轮播房间、未开播房间会一直失败，必须给出明确提示并恢复 UI。
       const rid = state.listen && state.listen.roomId;
-      try { JSON.parse(AndroidBridge.startListen(rid||0)); } catch(e){ toast('启动失败:'+e,'err'); }
+      if (!rid) { toast('没有可收听的直播间','warn'); restoreCtl(); return; }
+      let r = null;
+      try { r = JSON.parse(AndroidBridge.startListen(rid)); } catch (e) { r = { code:-1, msg:'启动失败: '+e }; }
+      // code: 1=已受理，0=未开播拒绝，-1=失败；只有 1 才算受理
+      if (!r || r.code <= 0) { toast((r && r.msg) || '该直播间暂无可收听的声音','warn'); restoreCtl(); }
       return;
     }
-    AndroidBridge.toggleListenPlay();
-  } catch(e){ _ctlBusyUntil = 0; if (ctl) ctl.classList.remove('busy'); }
+    const r2 = JSON.parse(AndroidBridge.toggleListenPlay());
+    if (r2 && r2.code < 0) { toast(r2.msg || '操作失败','warn'); restoreCtl(); }
+  } catch(e){ toast('操作失败: '+e,'err'); restoreCtl(); }
 }
 function setDanmaku(rid,on) {
   let res; try { res = JSON.parse(AndroidBridge.setDanmakuOpen(rid,on)); }
