@@ -52,8 +52,11 @@ object ListenPlayer {
     fun start(roomId: Long) { mainHandler.post { doStart(roomId) } }
 
     private fun doStart(roomId: Long) {
-        if (appCtx == null) return
+        val ctx = appCtx ?: return
         Logger.i("Listen", "[player] start room=$roomId 录制中=${LiveRecorder.isRecordingRoom(roomId)}")
+        // 媒体音量为 0 时播放器照常输出但用户听不到（真机实测：AudioTrack 帧数正常增长，
+        // 用户判断"没声音"）。这里主动检查并提示，避免误判为功能故障。
+        warnIfMuted(ctx, roomId)
         paused = false
         if (currentRoomId == roomId && player != null) {
             playing = true
@@ -119,6 +122,19 @@ object ListenPlayer {
                 if (s == seq) finishError(roomId, "获取直播流失败")
             }
         }, "ListenStream").apply { isDaemon = true; start() }
+    }
+
+    /** 媒体音量为 0 时给用户明确提示（否则"有声音输出但听不见"会被当成播放失败） */
+    private fun warnIfMuted(ctx: android.content.Context, roomId: Long) {
+        try {
+            val am = ctx.getSystemService(android.content.Context.AUDIO_SERVICE) as android.media.AudioManager
+            val cur = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC)
+            if (cur > 0) return
+            Logger.w("Listen", "媒体音量为 0，播放将无声")
+            notify(roomId, true, "媒体音量为 0，请调高音量")
+            // 弹一条提示（走桥的 toast 通道）
+            RoomManager.pushToast("媒体音量为 0，听直播不会有声音", "warn")
+        } catch (_: Exception) {}
     }
 
     private fun prepareAndPlay(roomId: Long, s: Long, url: String, isHls: Boolean, isPcdn: Boolean = false) {
