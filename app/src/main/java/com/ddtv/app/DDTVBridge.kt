@@ -568,22 +568,30 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
                 // 轮询循环捕获）→ 轮询线程永久死亡且 running 仍为 true，再也无法重启；
                 // 超大值则让检测间隔变成"天"，表现为静默失效。
                 pollInterval = o.optInt("pollInterval", pollInterval).coerceIn(5, 3600)
-                defaultQuality = o.optInt("quality", defaultQuality)
+                // 白名单外（0/负数/任意整数）保留旧值：qn 直接进 playurl，0 会让 B 站走未定义行为
+                defaultQuality = o.optInt("quality", defaultQuality).let {
+                    if (it in intArrayOf(30000, 20000, 10000, 400, 250, 150, 80)) it else defaultQuality
+                }
                 // 前端键名 autoRecord 对应 AppSettings.autoRecordDefault（历史命名差异）
                 autoRecordDefault = o.optBoolean("autoRecord", autoRecordDefault)
                 saveCover = o.optBoolean("saveCover", saveCover)
                 minFileSizeMB = o.optLong("minFileSizeMB", minFileSizeMB).let { if (it < 0) 0 else it }
                 splitByTitle = o.optBoolean("splitByTitle", splitByTitle)
-                splitSeconds = o.optLong("splitSeconds", splitSeconds)
-                splitSizeMB = o.optLong("splitSizeMB", splitSizeMB)
+                // 负分割值没有语义且会写进 prefs；上限 24h/100GB 防手滑输入超大值
+                splitSeconds = o.optLong("splitSeconds", splitSeconds).coerceIn(0, 86400)
+                splitSizeMB = o.optLong("splitSizeMB", splitSizeMB).coerceIn(0, 102400)
                 remuxAfterLive = o.optBoolean("remuxAfterLive", remuxAfterLive)
                 heartbeatGlobal = o.optBoolean("heartbeatGlobal", heartbeatGlobal)
                 danmakuDefault = o.optBoolean("danmakuDefault", danmakuDefault)
                 remindLive = o.optBoolean("remindLive", remindLive)
-                blockBarrage = o.optString("blockBarrage", blockBarrage)
-                fileNameFormat = o.optString("fileNameFormat", fileNameFormat)
+                // 长度上限：blockBarrage 每条弹幕都要 split/any 一遍（CPU 放大），
+                // fileNameFormat 展开后超 255 字节会让 createNewFile 抛 ENAMETOOLONG
+                blockBarrage = o.optString("blockBarrage", blockBarrage).take(512)
+                fileNameFormat = o.optString("fileNameFormat", fileNameFormat).take(120)
                 repairDeleteSource = o.optBoolean("repairDeleteSource", repairDeleteSource)
-                recordMode = o.optString("recordMode", recordMode)
+                recordMode = o.optString("recordMode", recordMode).let {
+                    if (it in setOf("flv", "hls", "auto")) it else recordMode
+                }
                 flvAppendOnReconnect = o.optBoolean("flvAppendOnReconnect", flvAppendOnReconnect)
                 debugServer = o.optBoolean("debugServer", debugServer)
                 keepScreenOn = o.optBoolean("keepScreenOn", keepScreenOn)

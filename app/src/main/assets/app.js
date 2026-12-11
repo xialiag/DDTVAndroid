@@ -173,8 +173,10 @@ function renderCSelect(el, options, value, onChange) {
   const label = el.querySelector('.cs-label');
   const update = v => {
     const opt = options.find(o => String(o.v) === String(v));
-    el.dataset.value = opt ? String(opt.v) : '';
-    label.textContent = opt ? opt.label : '';
+    // 失配时保留传入原值而不是清空：清空会让 saveSettings 的 Number('')=0
+    // 把 quality/recordMode 之类永久污染成 0/空串
+    el.dataset.value = opt ? String(opt.v) : String(v ?? '');
+    label.textContent = opt ? opt.label : (v != null && v !== '' ? String(v) : '请选择');
     menu.querySelectorAll('.cs-opt').forEach(o =>
       o.classList.toggle('selected', String(o.dataset.v) === String(el.dataset.value)));
   };
@@ -1734,10 +1736,10 @@ function renderSettings() {
   // 自定义下拉(替代原生 select)
   renderCSelect($('#setPoll'),
     [{v:'5',label:'5 秒'},{v:'10',label:'10 秒'},{v:'15',label:'15 秒'},{v:'30',label:'30 秒'},{v:'60',label:'60 秒'}],
-    String(s?s.pollInterval:15), ()=>saveSettings());
+    String(s&&s.pollInterval!=null?s.pollInterval:15), ()=>saveSettings());
   renderCSelect($('#setQn'),
     Object.entries(qnLabels).map(([k,v])=>({v:k,label:v})),
-    String(s?s.quality:10000), ()=>saveSettings());
+    String(s&&s.quality!=null?s.quality:10000), ()=>saveSettings());
   renderCSelect($('#setMode'),
     [{v:'flv',label:'FLV 直录'},{v:'hls',label:'HLS'},{v:'auto',label:'自动（有 HLS 用 HLS）'}],
     String(s?s.recordMode||'flv':'flv'), ()=>saveSettings());
@@ -1761,9 +1763,21 @@ function renderSettings() {
   refreshPermStatus();
 }
 function saveSettings() {
-  const s={pollInterval:Number($('#setPoll').dataset.value),autoRecord:$('#setAuto').checked,quality:Number($('#setQn').dataset.value),
-    recordMode:$('#setMode').dataset.value,
-    splitByTitle:$('#setSplitTitle').checked,splitSeconds:Number($('#setSplitH').value)*3600,splitSizeMB:Number($('#setSplitG').value)*1024,
+  // 关键：必须基于"完整镜像"合并，不能整体替换。
+  // 之前 const s={22 个键}; state.settings=s 会把 getSettings 拉到的
+  // saveCover/minFileSizeMB/updateRepo/sub* 等 10 个键直接洗掉，
+  // 下一次任意保存就把小心心/开播提醒/自动录制/转封装/字幕等全部写成 false，
+  // 且 pollInterval 压到 5、quality 压到 0（下拉值失配 → Number('')=0）。
+  const prev = state.settings || {};
+  const num = v => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+  const s = Object.assign({}, prev, {
+    pollInterval: num($('#setPoll').dataset.value) || prev.pollInterval || 15,
+    autoRecord:$('#setAuto').checked,
+    quality: num($('#setQn').dataset.value) || prev.quality || 10000,
+    recordMode: $('#setMode').dataset.value || prev.recordMode || 'auto',
+    splitByTitle:$('#setSplitTitle').checked,
+    splitSeconds: Math.max(0, num($('#setSplitH').value)*3600),
+    splitSizeMB: Math.max(0, num($('#setSplitG').value)*1024),
     remuxAfterLive:$('#setRemux').checked,remindLive:$('#setRemind').checked,
     heartbeatGlobal:$('#setHeartGlobal').checked,
     danmakuDefault:$('#setDmDefault').checked,
@@ -1774,11 +1788,14 @@ function saveSettings() {
     keepScreenOn:$('#setKeepScreen').checked,keepAliveJob:$('#setKeepAlive').checked,
     autoStart:$('#setAutoStart').checked,
     danmakuSrt:$('#setDanmakuSrt').checked,
-    danmakuSubFormat:$('#setSubFormat').dataset.value||'srt'};
+    danmakuSubFormat:$('#setSubFormat').dataset.value||'srt'});
   const r=JSON.parse(AndroidBridge.setSettings(JSON.stringify(s)));
   toast(r.msg, r.code<0?'err':'ok');
   if(r.code>0){
-    state.settings=s; updateStatusbar();
+    // 以 Kotlin 返回的全量真值回读：镜像天然完整，免疫任何"采集不全"漂移
+    try { state.settings = JSON.parse(AndroidBridge.getSettings()); }
+    catch(e){ state.settings = s; }
+    updateStatusbar();
     if(state.view==='settings'){ updateHeartBadges(s); }
     // 设置变更后同步刷新房间详情（弹幕总开关等提示文案依赖设置）
     if(state._detailOpen && state.currentRoom) renderRoomDetail(state.currentRoom);
@@ -1850,7 +1867,8 @@ function saveSubSettings() {
     });
     const r = JSON.parse(AndroidBridge.setSettings(JSON.stringify(updated)));
     toast(r.msg, r.code<0?'err':'ok');
-    if (r.code > 0) { state.settings = updated; updateStatusbar(); }
+    // 回读全量真值，避免镜像漂移（与 saveSettings 同一策略）
+    if (r.code > 0) { try { state.settings = JSON.parse(AndroidBridge.getSettings()); } catch(e){ state.settings = updated; } updateStatusbar(); }
     closeSubModal();
   } catch(e) { toast('保存失败：'+e,'err'); }
 }
@@ -1921,7 +1939,12 @@ let _updating = false;
 /* 检查更新（BBDown 同款）：silent=true 由启动时静默调用，无新版本/失败不打扰用户 */
 function checkUpdateNow(silent) {
   if (_updating) return;
-  const repo = ((state.settings&&state.settings.updateRepo)||'').trim();
+  // state.settings.updateRepo 可能被镜像漂移洗掉（历史 bug），Kotlin 侧才是真值；
+  // 镜像缺失时从桥取一次，而不是直接报"未配置"
+  let repo = ((state.settings&&state.settings.updateRepo)||'').trim();
+  if (!repo) {
+    try { const s = JSON.parse(AndroidBridge.getSettings()); repo = (s.updateRepo||'').trim(); if (state.settings) state.settings.updateRepo = repo; } catch(e){}
+  }
   if (!repo) { if (!silent) toast('更新仓库未配置，暂无法检查更新','warn'); return; }
   _updating = true;
   if (!silent) toast('正在检查更新…');
