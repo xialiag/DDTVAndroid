@@ -2033,9 +2033,12 @@ function onNativeEvent(evt) {
         const label = evt.label || (evt.active ? (evt.playing ? '正在收听' : '已暂停') : '');
         if (label && label !== prevLabel) {
           state._listenLabel = label;
-          // 缓冲/连接属于过程态，频繁变化，不打扰用户
-          if (label === '缓冲中…' || label === '连接中…') break;
-          toast(label, /失败|出错|结束/.test(label) ? 'err' : 'ok');
+          // 缓冲/连接属于过程态，不弹 toast 打扰；
+          // 注意不能用 break（会跳出整个 switch，跳过下面的 syncListenCtl()，
+          // 导致控制条永远停在"切换中…"）
+          if (label !== '缓冲中…' && label !== '连接中…') {
+            toast(label, /失败|出错|结束/.test(label) ? 'err' : 'ok');
+          }
         }
         if (state._detailOpen && state.currentRoom === (evt.roomId||0)) updateRoomDetail(state.currentRoom);
         if (evt.active === false) state._listenLabel = '';
