@@ -39,7 +39,7 @@ class CrashHandler private constructor(private val context: Context) : Thread.Un
 
         /** 获取所有崩溃日志文件列表（按时间倒序） */
         fun getCrashLogs(context: Context): List<File> {
-            val logDir = File(context.getExternalFilesDir(null), "logs")
+            val logDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "logs")
             if (!logDir.exists()) return emptyList()
             return logDir.listFiles { f -> f.name.startsWith("crash_") && f.name.endsWith(".txt") }
                 ?.sortedByDescending { it.lastModified() } ?: emptyList()
@@ -76,7 +76,7 @@ class CrashHandler private constructor(private val context: Context) : Thread.Un
     }
 
     private fun writeCrashToFile(t: Thread, e: Throwable) {
-        val logDir = File(context.getExternalFilesDir(null), "logs").apply { mkdirs() }
+        val logDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "logs").apply { mkdirs() }
         val ts = dateFormat.format(Date())
         val crashFile = File(logDir, "crash_$ts.txt")
 

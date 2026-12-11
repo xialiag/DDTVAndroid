@@ -62,6 +62,13 @@ object CoverCache {
         lastTrimAt = now
         val d = dir ?: return
         try {
+            // 负缓存淘汰必须在磁盘容量判断之前：绝大多数时候总大小远低于上限，
+            // 原来放在 `if (total <= MAX_CACHE_BYTES) return` 之后等于永不执行，
+            // 失败 URL（每次刷新都换签名参数）会无限累积。
+            if (negative.size > MAX_NEGATIVE) {
+                negative.entries.sortedBy { it.value }.take(negative.size - MAX_NEGATIVE)
+                    .forEach { negative.remove(it.key) }
+            }
             val files = d.listFiles()?.filter { it.isFile } ?: return
             var total = files.sumOf { it.length() }
             if (total <= MAX_CACHE_BYTES) return
@@ -69,10 +76,6 @@ object CoverCache {
                 if (total <= MAX_CACHE_BYTES) return@forEach
                 total -= f.length()
                 f.delete()
-            }
-            if (negative.size > MAX_NEGATIVE) {
-                negative.entries.sortedBy { it.value }.take(negative.size - MAX_NEGATIVE)
-                    .forEach { negative.remove(it.key) }
             }
         } catch (_: Exception) {}
     }
@@ -87,10 +90,13 @@ object CoverCache {
         Thread({
             try {
                 val bytes = Http.getBytes(url, referer = "https://www.bilibili.com/", timeoutMs = 15000)
-                if (bytes.isNotEmpty()) onDone?.invoke(writeCache(url, bytes)) else onDone?.invoke(null)
+                // 回调移到 try 外：onDone 是外部 lambda，它自己抛异常不应被当成
+                //「下载失败」写进负缓存 30 秒（会让封面整整半分钟拿不到）
+                val result = if (bytes.isNotEmpty()) writeCache(url, bytes) else null
+                try { onDone?.invoke(result) } catch (e: Exception) { Logger.w("Cover", "封面回调异常: ${e.message}") }
             } catch (e: Exception) {
                 negative[url] = System.currentTimeMillis()
-                onDone?.invoke(null)
+                try { onDone?.invoke(null) } catch (_: Exception) {}
             } finally {
                 inflight.remove(url)
             }

@@ -100,11 +100,24 @@ object LiveRecorder {
             pendingEnds[task.card.roomId] = files to reason
             return
         }
-        if (!task.consumeHadProduct()) return
+        if (!task.consumeHadProduct()) {
+            // 产物已被别的路径消费（例如本会话早先缓存过 pendingEnds、
+            // 重建后的 Activity 已通过 addListener 补发过）。顺手清掉残留，
+            // 否则下次 addListener 会把它当成新事件再补发一次 → 历史重复 + 修复任务重跑
+            pendingEnds.remove(task.card.roomId)
+            return
+        }
+        pendingEnds.remove(task.card.roomId)
         snapshot.forEach { it.onLiveEnded(task.card.roomId, files, reason) }
     }
     private fun notifyError(roomId: Long, error: String) =
         synchronized(listeners) { listeners.toList() }.forEach { it.onError(roomId, error) }
+
+    /** 房间被删除时清理按房间记录的节流表（否则长期增删房间会留下残留键） */
+    fun forgetRoom(roomId: Long) {
+        lastProgressPush.remove(roomId)
+        pendingEnds.remove(roomId)
+    }
 
     @Volatile var outputRoot: File = File("")
 
@@ -333,14 +346,16 @@ object LiveRecorder {
 
     private fun run(task: RecTask) {
         val card = task.card
-        card.recState = "recording"
-        card.recStartTime = System.currentTimeMillis()
-        card.recSize = 0
-        card.recSpeed = 0
-        card.files.clear()
-        card.lastError = ""
-        notifyStateChange(card.roomId, "recording", "")
         try {
+            // 状态写入与首次广播也放进 try：监听器回调（pushToJs → evaluateJavascript）
+            // 抛异常时若穿出 Thread.run 会直接崩进程，且 UI 永久停在初始状态
+            card.recState = "recording"
+            card.recStartTime = System.currentTimeMillis()
+            card.recSize = 0
+            card.recSpeed = 0
+            card.files.clear()
+            card.lastError = ""
+            notifyStateChange(card.roomId, "recording", "")
             recordLoop(task)
         } catch (e: Exception) {
             Logger.e("Recorder", "[${card.name}] 录制异常: ${e.message}")
@@ -352,7 +367,12 @@ object LiveRecorder {
             try { RoomManager.migratePlaceholderFolder(card, force = true) } catch (_: Exception) {}
         } finally {
             // 条件移除：若期间已重新 start（新任务入 map），不要误删新任务
-            synchronized(running) { running.remove(card.roomId, task) }
+            val removed = synchronized(running) { running.remove(card.roomId, task) }
+            if (removed) {
+                // 录制侧收尾必须同时结束中继会话：异常退出（未走正常 end() 分支）时
+                // RoomStream 连同 6~12MB 缓冲会永久留在 rooms 里，且不再有任何路径回收它
+                try { LiveStreamRelay.end(card.roomId) } catch (_: Exception) {}
+            }
         }
     }
 
@@ -695,10 +715,12 @@ object LiveRecorder {
                 var lastGood = 0L
                 while (pos + 11 <= len) {
                     raf.seek(pos)
-                    val type = raf.readUnsignedByte()
+                    // 低 5 位才是 tag type（高 2 位是 Filter/保留位），必须掩码后判断；
+                    // 与 alignToLastCompleteTag 保持一致，避免两处判定分叉
+                    val type = raf.readUnsignedByte() and 0x1F
                     val dataSize = ((raf.readUnsignedByte().toLong() shl 16) or
                         (raf.readUnsignedByte().toLong() shl 8) or raf.readUnsignedByte().toLong())
-                    if (type !in 8..18) break  // 非法类型：不是 tag 边界，停止
+                    if (type != 8 && type != 9 && type != 18) break  // 非法类型：不是 tag 边界，停止
                     val tagEnd = pos + 11 + dataSize
                     if (tagEnd + 4 > len) break  // data 或 prevTagSize 被截断
                     raf.seek(tagEnd)

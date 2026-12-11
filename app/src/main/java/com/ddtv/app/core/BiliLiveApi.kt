@@ -24,6 +24,9 @@ object BiliLiveApi {
     @Volatile private var imgKey = ""
     @Volatile private var subKey = ""
     @Volatile private var mixinKey = ""
+    /** mixinKey 的获取时刻：B 站会轮换 img_key/sub_key，缓存的 key 不设 TTL 会永久失效 */
+    @Volatile private var mixinKeyAt = 0L
+    private const val WBI_TTL_MS = 30 * 60_000L
 
     private val wbiLock = Any()
     /** 批量状态查询被风控的日志冷却（避免每轮轮询刷屏） */
@@ -37,15 +40,16 @@ object BiliLiveApi {
             mixinKey = ""
             imgKey = ""
             subKey = ""
+            mixinKeyAt = 0L
         }
         Logger.i("Api", "WBI 密钥已作废，下次请求重新获取")
     }
 
     /** 获取 WBI 密钥（从 nav 接口，免登录也可用） */
     fun ensureWbiKey(): Boolean {
-        if (mixinKey.isNotEmpty()) return true
+        if (mixinKey.isNotEmpty() && System.currentTimeMillis() - mixinKeyAt < WBI_TTL_MS) return true
         synchronized(wbiLock) {
-            if (mixinKey.isNotEmpty()) return true
+            if (mixinKey.isNotEmpty() && System.currentTimeMillis() - mixinKeyAt < WBI_TTL_MS) return true
             try {
                 val body = Http.get("$MAIN_DOMAIN/x/web-interface/nav")
                 val obj = JSONObject(body)
@@ -57,6 +61,7 @@ object BiliLiveApi {
                 imgKey = Wbi.extractKeyFromUrl(wbi.getString("img_url"))
                 subKey = Wbi.extractKeyFromUrl(wbi.getString("sub_url"))
                 mixinKey = Wbi.getMixinKey(imgKey, subKey)
+                mixinKeyAt = System.currentTimeMillis()
                 return true
             } catch (e: Exception) {
                 Logger.w("Api", "获取 WBI 密钥失败: ${e.message}")

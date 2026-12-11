@@ -346,11 +346,14 @@ object LiveStreamRelay {
     fun detach(reader: Reader) {
         val roomId = reader.roomId
         val s = reader.stream
+        // 录制状态在锁外读取：relay.lock 内反向取 LiveRecorder.running 锁是唯一一条
+        // relay→running 边，一旦将来有人在 running 锁内调 relay 就会成环。
+        // 这里只做「锁外探测 + 锁内校验」，语义不变（真的移除了才关心是否还在录）。
+        val stillRecording = LiveRecorder.isRecordingRoom(roomId)
         synchronized(lock) {
             s.activeReaders.remove(reader)
             // 只在该对象仍是当前会话时才回收房间（已被 begin 替换的旧对象随 GC 消失）
-            if (rooms[roomId] === s && s.activeReaders.isEmpty()
-                && !LiveRecorder.isRecordingRoom(roomId)) rooms.remove(roomId)
+            if (rooms[roomId] === s && s.activeReaders.isEmpty() && !stillRecording) rooms.remove(roomId)
         }
     }
 
@@ -363,20 +366,27 @@ object LiveStreamRelay {
      */
     fun poll(r: Reader): ByteArray? {
         val s = r.stream
-        synchronized(lock) {
+        var lagged = 0L
+        val result: ByteArray? = synchronized(lock) {
             // 会话已被重建（begin 替换）或房间已删除：该读者属于上一代，让其重连
             if (rooms[r.roomId] !== s) return null
             if (r.offset < s.startAbs) {
                 // 读者落后太多：要读的数据已被淘汰。直接跳过会在 FLV tag 链中留下空洞，
                 // 解码器报 "Invalid NAL unit size"/"Packet mismatch" → 画面卡死。
                 // 返回 null 让调用方断开并重新 attach（从新关键帧重新起播）。
-                Logger.w("Relay", "读者落后缓冲窗口（${s.startAbs - r.offset} 字节），触发重连")
-                return null
+                lagged = s.startAbs - r.offset
+                null
+            } else if (r.offset >= s.endAbs) {
+                ByteArray(0)
+            } else {
+                val data = slice(s, r.offset)
+                r.offset = s.endAbs
+                data
             }
-            if (r.offset >= s.endAbs) return ByteArray(0)
-            val data = slice(s, r.offset)
-            r.offset = s.endAbs
-            return data
         }
+        // 日志放到锁外：Logger 会落到文件锁+磁盘写，持 relay 全局锁做 IO
+        // 会让同一房间的录制侧 feed() 与所有读者一起停摆
+        if (lagged > 0) Logger.w("Relay", "读者落后缓冲窗口（$lagged 字节），触发重连")
+        return result
     }
 }

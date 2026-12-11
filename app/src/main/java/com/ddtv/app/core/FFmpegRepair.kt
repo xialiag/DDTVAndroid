@@ -21,6 +21,12 @@ object FFmpegRepair {
 
     /** 任务系统的活动 FFmpeg 会话（taskId → session，供取消） */
     private val activeSessions = java.util.concurrent.ConcurrentHashMap<String, com.arthenica.ffmpegkit.FFmpegSession>()
+    /**
+     * 每个 "taskId:mode" 当前会话的代数。FFmpeg 回调是异步的：用户点重试后新会话已开跑，
+     * 旧会话的回调可能随后才到，会把新任务的终态覆盖成失败并把新产物删掉。
+     * 回调里比对代数，非当前一代直接丢弃。
+     */
+    private val sessionGen = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /** 构造修复命令（任务系统与同步版共用）
      * 注意：ffmpeg-kit-full（非 GPL 构建）不含 libx264，转码只能用内置编码器 mpeg4（Android 播放器兼容）。
@@ -94,7 +100,16 @@ object FFmpegRepair {
         Logger.i("Repair", "开始[$mode] (任务#$taskId): $input")
         val cmd = buildCommand(input, mode, output)
         val sessionKey = "$taskId:$mode"
+        val gen = (sessionGen[sessionKey] ?: 0L) + 1
+        sessionGen[sessionKey] = gen
         val session = FFmpegKit.executeAsync(cmd, { s ->
+            // 过期会话（同 taskId:mode 已被新一次提交取代）：不动 active/activeSessions，
+            // 也不触发 onDone —— 否则会把新任务标成失败/完成，甚至删掉新任务的产物
+            if (sessionGen[sessionKey] != gen) {
+                Logger.w("Repair", "[$mode] 忽略过期会话回调 (任务#$taskId)")
+                return@executeAsync
+            }
+            sessionGen.remove(sessionKey)
             activeSessions.remove(sessionKey)
             active.remove(output)
             val rc = s?.returnCode?.value ?: -1
@@ -112,6 +127,7 @@ object FFmpegRepair {
         // executeAsync 在命令解析失败等场景返回 null，此时回调永不触发：
         // 直接放行会让 worker 的 while(state=="running") 永久空转、整条修复队列停摆。
         if (session == null) {
+            sessionGen.remove(sessionKey)
             active.remove(output)
             Logger.w("Repair", "[$mode] FFmpeg 会话创建失败 (任务#$taskId)")
             onDone(null, "FFmpeg 会话创建失败")

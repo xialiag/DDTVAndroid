@@ -519,6 +519,7 @@ object RoomManager {
         try { stopRecording(card) } catch (_: Exception) {}
         try { stopDanmaku(roomId) } catch (_: Exception) {}
         try { WatchHeartbeat.unregister(roomId) } catch (_: Exception) {}
+        try { LiveRecorder.forgetRoom(roomId) } catch (_: Exception) {}
         saveRooms()
         notifyRoomsChanged()
         // 弹幕存档写盘（读整份 jsonl + 写 json + 4 份 CSV）放到后台：
@@ -581,6 +582,9 @@ object RoomManager {
         // 批量查询（按 UID）
         val statusMap = BiliLiveApi.getStatusInfoByUids(list.map { it.uid })
         list.forEach { card ->
+            // 逐房间隔离：单个房间的监听器回调/兜底请求抛异常时，
+            // 不能中断本轮对其它房间的状态更新（否则后面的房间全被跳过，状态半提交）
+            try {
             val data = statusMap[card.uid]
             if (data != null) {
                 applyStatusInfo(card, data)
@@ -613,6 +617,9 @@ object RoomManager {
                 && !WatchHeartbeat.inCooldown(card.roomId)   // 连续失败后 5 分钟内不重试，避免风暴
                 && AccountManager.isLoggedIn()) {            // 登录检查放最后：最重的调用，最少触发
                 WatchHeartbeat.register(card.roomId, card.uid)
+            }
+            } catch (e: Exception) {
+                Logger.w("Room", "[${card.name}] 轮询处理异常: ${e.message}")
             }
         }
     }

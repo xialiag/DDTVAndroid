@@ -37,6 +37,9 @@ object Logger {
 
     @Volatile private var appContext: Context? = null
     private val fileLock = Any()
+    /** writer 线程已出队、尚未落盘的批次：flush() 需要它，否则崩溃时会丢最后一批日志 */
+    private val batchLock = Any()
+    @Volatile private var inflightBatch: List<LogLine>? = null
     /** 跨天检测的当前文件名日期。writer 线程与 CrashHandler.flush 都会读写，必须 volatile。 */
     @Volatile private var currentDay = ""
 
@@ -97,7 +100,9 @@ object Logger {
                 val batch = ArrayList<LogLine>(64)
                 batch.add(first)
                 while (batch.size < 200) { batch.add(fileQueue.poll() ?: break) }
+                synchronized(batchLock) { inflightBatch = batch }
                 appendBatchToFile(batch)
+                synchronized(batchLock) { if (inflightBatch === batch) inflightBatch = null }
             } catch (_: InterruptedException) {
                 return
             } catch (_: Exception) {
@@ -108,7 +113,11 @@ object Logger {
 
     /** 进程退出/需要立刻落盘时调用（如 CrashHandler） */
     fun flush() {
+        // writer 线程取出的批次已经离开 fileQueue，只看队列会漏掉它手里那批
+        // —— 崩溃现场最关键的几条恰好就在其中（进程被杀时队列里通常已经空了）。
+        val extra = synchronized(batchLock) { inflightBatch.also { inflightBatch = null } }
         val pending = ArrayList<LogLine>()
+        if (extra != null) pending.addAll(extra)  // 更早的批次排在前面
         while (true) { pending.add(fileQueue.poll() ?: break) }
         if (pending.isNotEmpty()) appendBatchToFile(pending)
     }

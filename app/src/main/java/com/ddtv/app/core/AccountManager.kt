@@ -261,14 +261,17 @@ object AccountManager {
 
     /** 开始扫码登录:生成二维码并启动轮询 */
     fun startQrcodeLogin() {
-        if (polling.get()) return
-        val pair = BiliLiveApi.qrcodeGenerate() ?: run {
+        // 先占位再请求：原来是 get() 判断 → 网络请求 → set(true) 的三步，
+        // 用户在登录页连点两次「刷新二维码」会穿过判断，生成两个 qrcode_key 并发轮询
+        // （其中一个的线程句柄被覆盖，cancel 时中断不掉，变成孤儿线程一直打 passport）
+        if (!polling.compareAndSet(false, true)) return
+        val pair = try { BiliLiveApi.qrcodeGenerate() } catch (e: Exception) { null } ?: run {
+            polling.set(false)
             listener?.onQrcodeUpdated(null, "获取二维码失败,请检查网络")
             return
         }
         qrUrl = pair.first
         currentKey = pair.second
-        polling.set(true)
         val png = QrCodeUtil.generateBase64Png(qrUrl, size = 512)
         listener?.onQrcodeUpdated(png, "请使用 B站 App 扫码登录")
 

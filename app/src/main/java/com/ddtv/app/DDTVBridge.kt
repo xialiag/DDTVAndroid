@@ -649,6 +649,12 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     @JavascriptInterface
     fun checkUpdate(repo: String, silent: Boolean) {
         val ownerRepo = repo.trim().removePrefix("https://github.com/").removeSuffix("/")
+        // owner/repo 只允许 GitHub 合法字符：含 ? # .. 会改掉请求路径/查询
+        if (!Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$").matches(ownerRepo)) {
+            Logger.w("Bridge", "updateRepo 格式非法: $ownerRepo")
+            pushToJs("{\"type\":\"update_result\",\"ok\":false,\"msg\":\"仓库名格式应为 owner/repo\"}")
+            return
+        }
         Thread({
             try {
                 val url = "https://api.github.com/repos/$ownerRepo/releases/latest"
@@ -686,7 +692,15 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     @JavascriptInterface
     fun openUrl(url: String) {
         try {
-            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+            // 只放行 http(s)：url 来自 update_result 事件（GitHub Release 的 html_url），
+            // 属于外部可控字段；intent:// / bilibili:// / file:// 会拉起任意 Activity 或本地文件
+            val u = Uri.parse(url)
+            val scheme = (u.scheme ?: "").lowercase()
+            if (scheme != "https" && scheme != "http") {
+                Logger.w("Bridge", "拒绝打开非 http(s) 链接: $scheme")
+                return
+            }
+            context.startActivity(Intent(Intent.ACTION_VIEW, u).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
         } catch (e: Exception) {
             Logger.w("Bridge", "打开链接失败: ${e.message}")
         }
@@ -1410,6 +1424,9 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             try { RoomManager.stopAllDanmaku() } catch (_: Exception) {}
             try { com.ddtv.app.core.WatchHeartbeat.stopAll() } catch (_: Exception) {}
             try { RoomManager.stopPolling() } catch (_: Exception) {}
+            // 本地中继端点：accept 线程 + 15s 空闲检查 + 最长 6h 的僵连接，
+            // 不停的话 Activity 销毁后仍常驻（中继的数据源已经 stopAll 了）
+            try { com.ddtv.app.core.LiveStreamServer.stop() } catch (_: Exception) {}
             // 2) 取消保活并置退出标记（顺序：先标记，避免停止服务后被 Job 立刻拉起）
             com.ddtv.app.core.KeepAlive.markExited(context, true)
             com.ddtv.app.core.KeepAlive.cancel(context)
@@ -1507,7 +1524,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     @JavascriptInterface
     fun saveLogsToFile(): String {
         return try {
-            val logDir = File(context.getExternalFilesDir(null), "logs").apply { mkdirs() }
+            val logDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "logs").apply { mkdirs() }
             val timestamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.CHINA)
                 .format(java.util.Date())
             val logFile = File(logDir, "ddtv_log_$timestamp.txt")
@@ -1846,6 +1863,13 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
 
     fun pushDanmaku(item: com.ddtv.app.core.DanmakuItem) {
         danmakuQueue.add(item)
+        // 入队侧硬上限：flush 由 webView.postDelayed 调度，WebView 被后台冻结时 post 不执行，
+        // 队列只增不减（大直播间 50~200 条/秒，几分钟就是上万条）。与弹幕缓冲同口径 2000。
+        if (danmakuQueue.size > 2000) {
+            var dropped = 0
+            while (danmakuQueue.size > 2000) { danmakuQueue.poll() ?: break; dropped++ }
+            if (dropped > 0) Logger.d("Bridge", "弹幕推送队列超限，丢弃最旧 $dropped 条")
+        }
         val shouldSchedule = synchronized(danmakuFlushLock) {
             if (danmakuFlushScheduled) false else { danmakuFlushScheduled = true; true }
         }

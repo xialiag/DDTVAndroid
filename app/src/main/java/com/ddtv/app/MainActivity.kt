@@ -279,14 +279,33 @@ class MainActivity : AppCompatActivity() {
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            allowFileAccess = true
+            allowFileAccess = true   // 加载 assets 需要
+            // file:// 源下再收紧两档：默认值随 API 版本漂移，显式关闭 =
+            // 即使前端出现未转义注入，也拿不到 content:// 与其他 file:// 文件
+            allowContentAccess = false
+            allowFileAccessFromFileURLs = false
+            allowUniversalAccessFromFileURLs = false
             setSupportZoom(false)
             builtInZoomControls = false
             cacheMode = WebSettings.LOAD_DEFAULT
-            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            // 页面全部来自 assets(file://)，不存在需要放行的 https→http 混合内容；
+            // 默认的 ALWAYS_ALLOW 只是白开一个降级面
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         }
         // addJavascriptInterface 与 loadUrl 在 onCreate 中 bridge 赋值后调用
-        webView.webViewClient = object : WebViewClient() {}
+        webView.webViewClient = object : WebViewClient() {
+            // 弹幕/错误文案全部经过 esc，理论上不会渲染出 <a>；但一旦出现（或注入成功），
+            // 默认行为会把 WebView 导航到外站，用户看到的是一个没有返回键的空白页。
+            // 只允许 file:// 与 about: 的站内导航，其余交给系统浏览器（或不处理）。
+            override fun shouldOverrideUrlLoading(view: WebView?, req: android.webkit.WebResourceRequest?): Boolean {
+                val u = req?.url?.toString() ?: return true
+                if (u.startsWith("file://") || u.startsWith("about:")) return false
+                try {
+                    startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(u)))
+                } catch (_: Exception) {}
+                return true
+            }
+        }
         webView.webChromeClient = WebChromeClient()
     }
 

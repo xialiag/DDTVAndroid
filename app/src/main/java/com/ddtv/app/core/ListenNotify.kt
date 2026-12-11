@@ -73,7 +73,13 @@ object ListenNotify {
     @Volatile private var coverRoomId = 0L
     @Volatile private var coverUrl = ""
 
-    /** 显示/更新通知。playing=true 显示暂停按钮 */
+    /**
+     * 显示/更新通知。playing=true 显示暂停按钮。
+     * 串行化：coverBmp/coverRoomId/coverUrl 三者是同一个不变式，
+     * 主线程（ListenPlayer.notify）与 CoverCache 下载回调线程都会进来，
+     * 交错时会出现「通知大图显示上一个房间的封面」。
+     */
+    @Synchronized
     fun show(roomId: Long, playing: Boolean, status: String) {
         val ctx = appCtx ?: return
         val card = RoomManager.getRoom(roomId)
@@ -87,7 +93,7 @@ object ListenNotify {
         var cover = coverBmp
         if (cover == null && url.isNotEmpty()) {
             CoverCache.cachedFile(url)?.let { f ->
-                cover = try { BitmapFactory.decodeFile(f.absolutePath) } catch (_: Exception) { null }
+                cover = decodeCover(f)
                 coverBmp = cover
             }
         }
@@ -95,15 +101,34 @@ object ListenNotify {
         // 封面未就绪：交给 CoverCache 异步下载（内部已并发去重），完成后补一次渲染
         if (cover == null && url.isNotEmpty()) {
             val rId = roomId
+            val rUrl = url
             CoverCache.cacheAsync(url) {
                 if (ListenPlayer.activeRoom() != rId) return@cacheAsync
-                CoverCache.cachedFile(url)?.let { f ->
-                    val bmp = try { BitmapFactory.decodeFile(f.absolutePath) } catch (_: Exception) { null } ?: return@cacheAsync
-                    coverBmp = bmp
-                    render(ctx, rId, RoomManager.getRoom(rId), ListenPlayer.isPlaying(), status, bmp)
-                }
+                // 回调线程不能直接写 coverBmp 再 render：那会绕过 show() 的串行化，
+                // 且此时用户可能已经切到别的房间。统一回到 show()，由它做代际校验与缓存填充。
+                if (CoverCache.cachedFile(rUrl) == null) return@cacheAsync
+                show(rId, ListenPlayer.isPlaying(), status)
             }
         }
+    }
+
+    /**
+     * 通知大图按目标尺寸采样解码。B 站直播间封面常见 1280×720，
+     * ARGB_8888 全尺寸解码每张约 3.5MB，而通知里只用得到约 512px。
+     * 采样后单张降到百 KB 级：切一次房就少一次 OOM 机会。
+     */
+    private fun decodeCover(f: java.io.File): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(f.absolutePath, bounds)
+            var scale = 1
+            while (bounds.outWidth / (scale * 2) >= 512 && bounds.outHeight / (scale * 2) >= 512) scale *= 2
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = scale
+                inPreferredConfig = Bitmap.Config.RGB_565  // 封面不需要 alpha，内存再省一半
+            }
+            BitmapFactory.decodeFile(f.absolutePath, opts)
+        } catch (_: Exception) { null }
     }
 
     private fun render(ctx: Context, roomId: Long, card: RoomCard?, playing: Boolean, status: String, cover: Bitmap?) {

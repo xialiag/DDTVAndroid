@@ -138,7 +138,22 @@ object DebugServer {
     private fun handle(sock: java.net.Socket) {
         try {
             sock.soTimeout = 30_000
-            val line = sock.getInputStream().bufferedReader(Charsets.UTF_8).readLine() ?: return
+            val reader = sock.getInputStream().bufferedReader(Charsets.UTF_8)
+            val line = reader.readLine() ?: return
+            // 读完请求头（原来只读首行，Host 校验无从下手）。
+            // 局域网模式下端口对所有设备开放且零鉴权，若不校验 Host，
+            // 恶意网页可借 DNS rebinding（域名解析到 127.0.0.1）跨源读走 /logs 全量日志。
+            var hostHeader = ""
+            while (true) {
+                val h = reader.readLine() ?: break
+                if (h.isEmpty()) break
+                if (h.startsWith("Host:", ignoreCase = true)) hostHeader = h.substring(5).trim()
+            }
+            if (!isLocalHost(hostHeader)) {
+                Logger.w("Debug", "拒绝非本机 Host 的调试请求: $hostHeader")
+                respond(sock, "Forbidden: bad Host", "text/plain", 403)
+                return
+            }
             val parts = line.split(" ")
             val path = parts.getOrNull(1) ?: "/"
             val query = path.substringAfter('?', "")
@@ -172,6 +187,38 @@ object DebugServer {
         } finally {
             try { sock.close() } catch (_: Exception) {}
         }
+    }
+
+    /** 本机 IPv4 地址缓存（局域网访问时 Host 是手机 IP，需要放行） */
+    @Volatile private var localIpsCache: Set<String> = emptySet()
+    @Volatile private var localIpsAt = 0L
+
+    private fun localIps(): Set<String> {
+        val now = System.currentTimeMillis()
+        if (now - localIpsAt < 60_000L && localIpsCache.isNotEmpty()) return localIpsCache
+        val out = mutableSetOf<String>()
+        try {
+            java.net.NetworkInterface.getNetworkInterfaces().toList().forEach { ni ->
+                if (!ni.isUp || ni.isLoopback) return@forEach
+                ni.inetAddresses.toList().forEach { a ->
+                    if (a is java.net.Inet4Address && !a.isLoopbackAddress) {
+                        out.add(a.hostAddress ?: "")
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        localIpsCache = out
+        localIpsAt = now
+        return out
+    }
+
+    private fun isLocalHost(hostHeader: String): Boolean {
+        if (hostHeader.isEmpty()) return false
+        // 去掉端口；IPv6 形如 [::1]:19864
+        val h = hostHeader.substringBeforeLast(':', hostHeader).trim('[', ']').lowercase()
+        if (h == "localhost" || h == "127.0.0.1" || h == "::1") return true
+        // 本机 IP 或 0.0.0.0 绑定下的实际网卡地址
+        return localIps().contains(h)
     }
 
     private fun respond(sock: java.net.Socket, body: String, ct: String, status: Int = 200) {

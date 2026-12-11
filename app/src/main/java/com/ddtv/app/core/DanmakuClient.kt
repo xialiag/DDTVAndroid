@@ -28,15 +28,32 @@ class DanmakuClient(private val card: RoomCard) {
     @Volatile var connected = false
     @Volatile private var stopped = false
     @Volatile private var connectThread: Thread? = null
+    /** 连接世代：retry/start 递增，旧 connectLoop 据此自行退出（stopped 会被重置，不能单独依赖） */
+    @Volatile private var connectGen = 0L
 
     fun start() {
-        stopped = false
-        if (connectThread?.isAlive == true) return
-        connectThread = Thread({ connectLoop() }, "Danmaku-${card.roomId}").apply { isDaemon = true; start() }
+        // 加锁做 check-then-act：retry()/ensureDanmaku() 可能并发进入，
+        // 原来的 isAlive 判断会让两条 connectLoop 同时建 WS，后建者覆盖 ws，
+        // 前者那条连接再也不受 stop() 管，永久挂在 B 站
+        synchronized(this) {
+            stopped = false
+            if (connectThread?.isAlive == true) return
+            val g = ++connectGen
+            connectThread = Thread({ connectLoop(g) }, "Danmaku-${card.roomId}").apply { isDaemon = true; start() }
+        }
     }
 
     /** 手动重连（风控停止自动重试后由 UI 触发） */
-    fun retry() = start()
+    fun retry() {
+        // 旧线程若卡在会话语义里（未完全退出），强制打断，否则 isAlive 判重会
+        // 让它直接 return，UI 永远停在「重连中…」
+        synchronized(this) {
+            connectGen++  // 让仍存活的旧循环立刻判定为过期（stopped 会被 start 重置为 false）
+            try { connectThread?.interrupt() } catch (_: Exception) {}
+            connectThread = null
+        }
+        start()
+    }
 
     fun stop() {
         stopped = true
@@ -51,16 +68,16 @@ class DanmakuClient(private val card: RoomCard) {
         listener?.onStatus(card.roomId, false, "已断开")
     }
 
-    private fun connectLoop() {
+    private fun connectLoop(gen: Long) {
         var failCount = 0
-        while (!stopped) {
+        while (!stopped && connectGen == gen) {
             try {
                 val server = BiliLiveApi.getDanmuServer(card.roomId)
                 if (server == null) {
                     // 获取弹幕服务器失败（风控 -352 等）：先退避重试；连续 3 次失败后停止自动重试，
                     // 避免持续请求把 IP 信誉越刷越黑（-352 多为 IP/指纹风控，冷却后手动重连即可）
                     failCount++
-                    if (stopped) return
+                    if (stopped || connectGen != gen) return
                     if (failCount >= 3) {
                         Logger.w("Danmaku", "[${card.roomId}] 弹幕服务器连续获取失败，停止自动重试（弹幕面板可手动重连）")
                         listener?.onStatus(card.roomId, false, "连接失败，点击重试")
@@ -78,7 +95,7 @@ class DanmakuClient(private val card: RoomCard) {
             } catch (e: Exception) {
                 Logger.w("Danmaku", "[${card.roomId}] 连接异常: ${e.message}")
             }
-            if (stopped) return
+            if (stopped || connectGen != gen) return
             try { Thread.sleep(3000) } catch (_: InterruptedException) { return }
         }
     }
@@ -215,6 +232,12 @@ class DanmakuClient(private val card: RoomCard) {
         val version = header.short.toInt()
         val op = header.int
         if (packetLen < 16 || data.size < packetLen) return
+        // headerLen 必须落在 [16, packetLen]：畸形包/协议升级时 copyOfRange 会抛
+        // IndexOutOfBoundsException 被上层 catch 吞掉，表现为"连接正常但一条弹幕都没有"
+        if (headerLen < 16 || headerLen > packetLen) {
+            Logger.w("Danmaku", "非法包头 headerLen=$headerLen packetLen=$packetLen，丢弃")
+            return
+        }
         val body = data.copyOfRange(headerLen, packetLen)
 
         when (version) {
@@ -306,7 +329,12 @@ class DanmakuClient(private val card: RoomCard) {
                         Logger.w("Danmaku", "[${card.roomId}] 认证被拒绝: ${obj.optString("message")}")
                         listener?.onStatus(card.roomId, false, "认证失败: ${obj.optString("message")}")
                     }
-                } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    // 认证包解析失败时不能静默：connected 保持 false、心跳不启动，
+                    // UI 会永远停在「已连接，认证中…」，用户无从判断是认证被拒还是解析出错
+                    Logger.w("Danmaku", "[${card.roomId}] 认证包解析失败: ${e.message}")
+                    listener?.onStatus(card.roomId, false, "认证解析失败")
+                }
             }
         }
     }
