@@ -106,7 +106,7 @@ object DanmakuExport {
         val sb = StringBuilder(assHeader(opts.fontSize, opts.font))
         val segs = segments(sorted, startMs)
         segs.forEachIndexed { i, (t, end) ->
-            val text = label(sorted[i], opts).replace("\n", " ")
+            val text = escAss(label(sorted[i], opts))
             sb.append("Dialogue: 0,").append(fmtAssTime(t)).append(",").append(fmtAssTime(end))
                 .append(",Default,,0,0,0,,").append(text).append('\n')
         }
@@ -122,7 +122,19 @@ object DanmakuExport {
         return String.format(Locale.CHINA, "&H00%02x%02x%02x", b, g, r)
     }
 
-    private fun escAss(s: String): String = s.replace("\\", "").replace("\n", " ").replace("\r", " ")
+    /**
+     * ASS 文本转义。
+     * - 反斜杠必须去掉：`\N` / `\h` / `\alpha` 等是 ASS 控制符
+     * - 花括号必须替换：`{...}` 是 override tag 块，弹幕里输入 `{\alpha&HFF&}` 可让文字透明、
+     *   `{\an8}` 可改对齐，等于让观众篡改字幕样式
+     * 逗号不用处理：Dialogue 的 text 是最后一个字段，内部逗号合法
+     */
+    private fun escAss(s: String): String = s
+        .replace("\\", "")
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .replace("{", "｛")
+        .replace("}", "｝")
 
     /**
      * 弹幕列表 → .ass **弹幕**(滚动)：每条弹幕 \move 从右(1280)往左(-340)飞过，按条分轨道，带弹幕颜色。

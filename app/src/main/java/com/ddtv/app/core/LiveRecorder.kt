@@ -49,6 +49,17 @@ object LiveRecorder {
     /** 多监听器注册 */
     fun addListener(l: Listener) {
         synchronized(listeners) { listeners.add(l) }
+        // 补发 UI 重建期间缓存的结束事件（否则那一段录制会无历史/无转封装）
+        if (pendingEnds.isNotEmpty()) {
+            val snapshot = pendingEnds.toMap()
+            pendingEnds.clear()
+            snapshot.forEach { (roomId, v) ->
+                try { l.onLiveEnded(roomId, v.first, v.second) } catch (_: Exception) {}
+            }
+            if (snapshot.isNotEmpty()) {
+                Logger.i("Recorder", "补发 ${snapshot.size} 条缓存的录制结束事件")
+            }
+        }
     }
 
     fun removeListener(l: Listener) {
@@ -72,6 +83,26 @@ object LiveRecorder {
         synchronized(listeners) { listeners.toList() }.forEach { it.onSegmentEnd(roomId, file) }
     private fun notifyLiveEnded(roomId: Long, files: List<String>, reason: String) =
         synchronized(listeners) { listeners.toList() }.forEach { it.onLiveEnded(roomId, files, reason) }
+
+    /**
+     * 无监听者期间产生的结束事件：Activity 销毁（listener 被摘除）时录制线程可能仍在收尾，
+     * 若此时就 consumeHadProduct 并 notify（列表为空），历史/弹幕存档/转封装会被**永久丢弃**
+     * —— CAS 已消费，重建的 Activity 再也收不到。这里先缓存，等 addListener 时补发。
+     */
+    private val pendingEnds = java.util.concurrent.ConcurrentHashMap<Long, Pair<List<String>, String>>()
+
+    /** 有产物才通知；无监听者时缓存待补发（不消费 hadProduct 语义由 CAS 在补发时完成） */
+    private fun notifyLiveEndedIfProduct(task: RecTask, files: List<String>, reason: String) {
+        if (!task.hadProduct) return
+        val snapshot = synchronized(listeners) { listeners.toList() }
+        if (snapshot.isEmpty()) {
+            Logger.w("Recorder", "结束事件暂无监听者（UI 重建中），缓存待补发 room=${task.card.roomId}")
+            pendingEnds[task.card.roomId] = files to reason
+            return
+        }
+        if (!task.consumeHadProduct()) return
+        snapshot.forEach { it.onLiveEnded(task.card.roomId, files, reason) }
+    }
     private fun notifyError(roomId: Long, error: String) =
         synchronized(listeners) { listeners.toList() }.forEach { it.onError(roomId, error) }
 
@@ -285,10 +316,7 @@ object LiveRecorder {
         // 不再触发通知，这里补一次（幂等：notifyLiveEnded 内部按已记录去重）
         tasks.forEach { t ->
             // hadProduct 一次性消费：避免录制线程收尾与这里各通知一次 → 历史重复记录
-            val first = t.consumeHadProduct()
-            if (first) {
-                try { notifyLiveEnded(t.card.roomId, t.card.files.toList(), "stopped") } catch (_: Exception) {}
-            }
+            try { notifyLiveEndedIfProduct(t, t.card.files.toList(), "stopped") } catch (_: Exception) {}
             // 复位运行态，避免重启后 UI 仍显示"正在录制"（recState 只在录制线程置位）
             try {
                 if (t.card.recState == "recording") t.card.recState = "idle"
@@ -343,7 +371,7 @@ object LiveRecorder {
                     0 -> {
                         Logger.i("Recorder", "[${card.name}] 直播已结束，完成录制")
                         // 用 consume：同一会话只通知一次，避免历史/转封装/m4a 重复
-                        if (task.consumeHadProduct()) notifyLiveEnded(roomId, card.files.toList(), "live_ended")
+                        notifyLiveEndedIfProduct(task, card.files.toList(), "live_ended")
                         break
                     }
                     // 轮播(2)无流：B站侧 playurl 为空（实测 app-room/web-room 均 EMPTY），
@@ -352,14 +380,14 @@ object LiveRecorder {
                         Logger.w("Recorder", "[${card.name}] 轮播中无可用流，停止录制尝试(等待真实开播)")
                         // 本轮若已录出产物（如开播瞬间拉起、随后转入轮播），必须落历史，
                         // 否则这段文件成为"无人认领"的孤儿（不进历史也不触发转封装）
-                        if (task.consumeHadProduct()) notifyLiveEnded(roomId, card.files.toList(), "live_ended")
+                        notifyLiveEndedIfProduct(task, card.files.toList(), "live_ended")
                         break
                     }
                     else -> {
                         // 内存显示在播但取不到流：先直连 API 连续确认（残留"开播"缓存时其实就是下播了）
                         if (BiliLiveApi.confirmStopLive(roomId)) {
                             Logger.i("Recorder", "[${card.name}] 直播已结束(确认)，完成录制")
-                            if (task.consumeHadProduct()) notifyLiveEnded(roomId, card.files.toList(), "live_ended")
+                            notifyLiveEndedIfProduct(task, card.files.toList(), "live_ended")
                             break
                         }
                         // 直播中(1)但取不到流：B 站对付费/私密/权限受限直播的实际行为
@@ -444,7 +472,7 @@ object LiveRecorder {
                 // 手动停止也触发结束事件（对应原版 RecEndEvent + History 记录）
                 // 用"本次会话是否产生过产物"判断，而不是当前 files 是否为空：
                 // 最后一段恰因阈值被删除时 files 为空，会导致整场历史/弹幕存档/转封装全部跳过。
-                if (task.consumeHadProduct()) notifyLiveEnded(roomId, card.files.toList(), "stopped")
+                notifyLiveEndedIfProduct(task, card.files.toList(), "stopped")
                 break
             }
 
@@ -456,7 +484,7 @@ object LiveRecorder {
                     if (task.cancel.get()) break
                     if (r2 == null) {
                         if (RoomManager.getLiveStatus(roomId) == 0) {
-                            if (task.consumeHadProduct()) notifyLiveEnded(roomId, card.files.toList(), "live_ended")
+                            notifyLiveEndedIfProduct(task, card.files.toList(), "live_ended")
                             break
                         }
                         if (!retryDelay(task, 3000)) break
@@ -464,7 +492,7 @@ object LiveRecorder {
                     continue
                 }
                 if (RoomManager.getLiveStatus(roomId) == 0 || BiliLiveApi.confirmStopLive(roomId)) {
-                    if (task.consumeHadProduct()) notifyLiveEnded(roomId, card.files.toList(), "live_ended")
+                    notifyLiveEndedIfProduct(task, card.files.toList(), "live_ended")
                     break
                 }
                 // 下播前节流：15 秒再检测（原版防刷屏）
@@ -484,12 +512,12 @@ object LiveRecorder {
                         continue
                     }
                     Logger.w("Recorder", "[${card.name}] 重试耗尽，结束本次录制")
-                    if (task.consumeHadProduct()) notifyLiveEnded(roomId, card.files.toList(), "retry_exhausted")
+                    notifyLiveEndedIfProduct(task, card.files.toList(), "retry_exhausted")
                     break
                 }
                 "live_ended" -> {
                     Logger.i("Recorder", "[${card.name}] 直播已结束，完成录制")
-                    if (task.consumeHadProduct()) notifyLiveEnded(roomId, card.files.toList(), "live_ended")
+                    notifyLiveEndedIfProduct(task, card.files.toList(), "live_ended")
                     break
                 }
                 "cut" -> {
@@ -992,6 +1020,10 @@ object LiveRecorder {
         var initWritten = false  // init segment 每文件只拼一次（提升到 while 外，避免重复 moov 损坏拼接文件）
         var m3u8Url = hlsUrl
         var consecutiveFailures = 0  // 连续失败计数（403/网络）：达到上限收尾换备线，避免同线路无限重试
+        // 无新分片的空闲轮次：下播瞬间 m3u8 可能仍返回旧列表（无新分片），
+        // 原实现会无限 sleep(1500)+continue，既不收尾也不落历史（FLV 有 30s readTimeout 兜底，
+        // HLS 这段没有任何超时）。超过阈值就按直播状态分流。
+        var idleRounds = 0
 
         try {
             FileOutputStream(file, true).use { fos ->
@@ -1101,6 +1133,7 @@ object LiveRecorder {
                                 break
                             }
                             consecutiveFailures = 0
+                            idleRounds = 0
                             currentLocation = seg.index
                             downloadedAny = true
                         }
@@ -1123,7 +1156,18 @@ object LiveRecorder {
                         return "cut"  // 下播由外层 live_status 判定；这里切段让外层重新取流
                     }
                     if (!downloadedAny) {
-                        // 没有新分片：检查直播状态，仍开播则稍等
+                        // 没有新分片：稍等再拉 m3u8。累计超过约 30 秒仍无新分片，
+                        // 说明流已停（下播/线路无数据），收尾并按直播状态分流，避免无限空转。
+                        idleRounds++
+                        if (idleRounds >= 20) {
+                            Logger.w("Recorder", "[${card.name}] [HLS] 连续 ${idleRounds} 轮无新分片，收尾")
+                            stopWatch.stop()
+                            if (finalizeSegment(card, file)) {
+                                markHadProduct(roomId)
+                                notifySegmentEnd(roomId, afterSegmentFinalized(card, file))
+                            }
+                            return if (RoomManager.getLiveStatus(roomId) != 0) "retry" else "live_ended"
+                        }
                         Thread.sleep(1500)
                         continue
                     }

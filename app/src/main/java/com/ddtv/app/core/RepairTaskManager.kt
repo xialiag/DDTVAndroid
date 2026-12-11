@@ -191,6 +191,14 @@ object RepairTaskManager {
                     t.state = "running"
                     notifyChanged()
                     FFmpegRepair.repairAsync(t.input, t.mode, t.id) { output, err ->
+                        // 终态一次性：worker 可能已因超时把该任务置为 failed 并 cancelAsync，
+                        // 但 ffmpeg-kit 的回调仍会到达。不守卫就会把 failed 改回 done，
+                        // 而产物已被 FFmpegRepair 删掉（target.delete()）→ 任务显示"完成"
+                        // 但 output 指向不存在的文件；反向也会把 done 倒退成 failed。
+                        if (t.state != "running") {
+                            Logger.w("RepairQueue", "任务#${t.id} 已是 ${t.state}，忽略迟到回调")
+                            return@repairAsync
+                        }
                         if (t.cancelled) {
                             t.state = "cancelled"
                             t.error = "已取消"

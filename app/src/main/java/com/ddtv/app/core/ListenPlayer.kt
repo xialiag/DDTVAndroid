@@ -40,6 +40,14 @@ object ListenPlayer {
     /** 操作序号：停止/暂停/失败/重建均递增，过期的取流与构建直接放弃 */
     @Volatile private var seq = 0L
 
+    /**
+     * 中继降级标志：复用录制流失败（中继尚无数据/录制正在换线）时置位，
+     * 下次起播直接走独立取流 —— 否则两次重连都撞 503 后直接报错，
+     * 而 B 站侧直播其实还在、独立取流能正常播。
+     * 用户主动停止时清除；READY 成功后也清除。
+     */
+    @Volatile private var relayFallback = false
+
     fun init(context: Context) {
         appCtx = context.applicationContext
         ListenNotify.init(context)
@@ -207,7 +215,11 @@ object ListenPlayer {
                         }
                         if (reconnectCount < 2) {
                             reconnectCount++
-                            Logger.w("Listen", "[player] 第 $reconnectCount/2 次重连…")
+                            // 复用录制流的首次失败通常是"中继暂时没数据"（录制正在换线/刚启动）。
+                            // 置降级标志：下一次 start() 改走独立取流，避免两次重连都撞 503 后
+                            // 直接报错——此时 B 站侧直播其实还在，独立取流能正常播。
+                            if (LiveRecorder.isFlvRecording(roomId)) relayFallback = true
+                            Logger.w("Listen", "[player] 第 $reconnectCount/2 次重连…${if (relayFallback) "(改走独立取流)" else ""}")
                             notify(roomId, false, "播放出错，尝试重连…")
                             mainHandler.postDelayed({
                                 if (s != seq) return@postDelayed
@@ -252,6 +264,8 @@ object ListenPlayer {
     }
 
     private fun releaseAndClear() {
+        // 注意：不在这里清 relayFallback —— 重连路径会经过 releaseAndClear，
+        // 清了就失去降级效果。只在用户主动 stop 时清（见 doStop）。
         try { ListenNotify.cancel() } catch (_: Exception) {}
         seq++  // 使所有在途操作失效
         releasePlayer()
@@ -297,6 +311,7 @@ object ListenPlayer {
     private fun doStop() {
         Logger.i("Listen", "[player] 停止收听")
         val rid = currentRoomId
+        relayFallback = false   // 用户主动停止后，下次听直播重新尝试复用录制流
         releaseAndClear()
         paused = false
         if (rid != 0L) notify(rid, false, "已停止收听")
