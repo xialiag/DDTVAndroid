@@ -1505,7 +1505,14 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
                     if (!com.ddtv.app.core.FFmpegRepair.isPlayable(f.absolutePath)) { broken++; toRepair.add(f.absolutePath) }
                     if (i % 20 == 0) com.ddtv.app.core.Logger.i("Bridge", "扫描进度 ${i + 1}/${flvs.size}")
                 }
-                toRepair.forEach { com.ddtv.app.core.RepairTaskManager.submit(it, "remux") }
+                toRepair.forEach { path ->
+                    // remux 的输出是 xxx.mp4：若同名产物已存在（上次进程中途被杀留下的
+                    // 半截文件，或旧版本转出的坏文件），repairAsync 会因"目标存在"直接判完成，
+                    // 坏文件永远修不掉。此时改用 repair 模式写 _repaired.mp4，绕过冲突且不覆盖原产物
+                    val mp4 = java.io.File(com.ddtv.app.core.FFmpegRepair.outputFor(path, "remux"))
+                    val mode = if (mp4.exists()) "repair" else "remux"
+                    com.ddtv.app.core.RepairTaskManager.submit(path, mode)
+                }
                 val msg = "扫描完成：共 ${flvs.size} 个 FLV，损坏 $broken 个，已加入修复队列"
                 com.ddtv.app.core.Logger.i("Bridge", msg)
                 com.ddtv.app.core.RoomManager.pushToast(msg, "info")

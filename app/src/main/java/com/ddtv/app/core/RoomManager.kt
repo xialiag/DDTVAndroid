@@ -809,7 +809,52 @@ object RoomManager {
     /**
      * 统计数据：监控/直播/录制中房间数、今日录制文件数/大小、存储占用
      */
+    // 统计缓存：getStats 由同步桥调用（JS 线程），原来每次都全目录三层 listFiles + 逐文件
+    // stat，数据页 5s 轮询一次 → JS 线程反复阻塞（几千个录制文件时数百 ms~秒级）
+    @Volatile private var statsJson = ""
+    @Volatile private var statsAt = 0L
+    @Volatile private var statsBusy = false
+    private const val STATS_TTL_MS = 15_000L
+
     fun getStats(): JSONObject {
+        val now = System.currentTimeMillis()
+        if (statsJson.isNotEmpty() && now - statsAt < STATS_TTL_MS) {
+            return try { JSONObject(statsJson) } catch (_: Exception) { JSONObject() }
+        }
+        if (!statsBusy) {
+            statsBusy = true
+            Thread({
+                try {
+                    val j = computeStats()
+                    statsJson = j.toString()
+                    statsAt = System.currentTimeMillis()
+                } catch (_: Exception) {
+                } finally { statsBusy = false }
+            }, "Stats").apply { isDaemon = true; start() }
+        }
+        // 首次无缓存：返回轻量版（房间计数即时，磁盘统计等后台算完）
+        return if (statsJson.isNotEmpty()) {
+            try { JSONObject(statsJson) } catch (_: Exception) { lightStats() }
+        } else lightStats()
+    }
+
+    /** 只读内存状态的轻量统计：无磁盘 IO */
+    private fun lightStats(): JSONObject {
+        val all = getRooms()
+        return JSONObject().apply {
+            put("monitoring", all.size)
+            put("live", all.count { it.liveStatus == 1 || it.liveStatus == 2 })
+            put("recording", all.count { it.recState == "recording" })
+            put("historyCount", getHistories().size)
+            put("todayFiles", 0)
+            put("todayBytes", 0L)
+            put("totalBytes", 0L)
+            put("pending", true)
+        }
+    }
+
+    /** 全量统计（含磁盘扫描）：只在后台线程调用 */
+    private fun computeStats(): JSONObject {
         val all = getRooms()
         val live = all.count { it.liveStatus == 1 || it.liveStatus == 2 }
         val recording = all.count { it.recState == "recording" }

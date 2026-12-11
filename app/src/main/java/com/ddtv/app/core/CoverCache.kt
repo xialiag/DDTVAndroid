@@ -75,8 +75,12 @@ object CoverCache {
             val files = d.listFiles()?.filter { it.isFile } ?: return
             var total = files.sumOf { it.length() }
             if (total <= MAX_CACHE_BYTES) return
+            // 保留最近 10 分钟写入的文件：刚缓存好就被删会让正在加载的 <img content://>
+            // 直接显示裂图（WebView 拿到 URI 后异步读，删除窗口足够踩中）
+            val protectAfter = now - 10 * 60 * 1000L
             files.sortedBy { it.lastModified() }.forEach { f ->
                 if (total <= MAX_CACHE_BYTES) return@forEach
+                if (f.lastModified() >= protectAfter) return@forEach
                 total -= f.length()
                 f.delete()
             }

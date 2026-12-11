@@ -770,7 +770,9 @@ object BiliLiveApi {
                 if (cookie.isEmpty()) {
                     Logger.w("Api", "qrcode/poll 登录成功但未提取到任何 cookie（data.url=$crossDomainUrl）")
                 } else {
-                    Logger.i("Api", "qrcode/poll 登录成功，已提取 cookie（字段: ${cookie.split(';').mapNotNull { it.substringBefore('=').trim().ifEmpty { null } }.joinToString(",")}）")
+                    // 不再打印字段名清单：日志会经 DebugServer /logs 外发，
+                    // 字段名组合本身就是凭据形态线索
+                    Logger.i("Api", "qrcode/poll 登录成功，已提取 cookie（${cookie.split(';').count { it.contains('=') }} 项）")
                 }
             } else {
                 Logger.d("Api", "qrcode/poll 状态 code=$code msg=$msg")

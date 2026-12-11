@@ -341,7 +341,9 @@ class DanmakuClient(private val card: RoomCard) {
 
     private fun parseMessage(json: String) {
         val obj = JSONObject(json)
-        val cmd = obj.optString("cmd", "")
+        // B 站不同版本/协议下的 cmd 会带后缀（DANMU_MSG:4:0:2:2:2:0、INTERACT_WORD:2），
+        // 精确相等会把这些消息整体丢弃；统一取冒号前的主命令名
+        val cmd = obj.optString("cmd", "").substringBefore(':')
         val listener = listener ?: return
         val roomId = card.roomId
         val item = when {

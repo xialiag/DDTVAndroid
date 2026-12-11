@@ -1088,6 +1088,19 @@ object LiveRecorder {
                             continue
                         }
                     }
+                    // master playlist（多码率）：本身没有分片，必须取第一个变体的 URI 再解析。
+                    // 不处理时会一直得到空分片列表 → 空转到 idle 阈值收尾 → 重取仍是 master，反复切段
+                    if (!m3u8Text.contains("#EXTINF") && m3u8Text.contains("#EXT-X-STREAM-INF")) {
+                        val ls = m3u8Text.lines().map { it.trim() }
+                        val mi = ls.indexOfFirst { it.startsWith("#EXT-X-STREAM-INF") }
+                        val variant = ls.getOrNull(mi + 1)
+                        if (!variant.isNullOrEmpty() && !variant.startsWith("#")) {
+                            m3u8Url = if (variant.startsWith("http")) variant
+                                       else buildSegmentUrl(m3u8Url, variant, "m3u8")
+                            Logger.i("Recorder", "[${card.name}] [HLS] 解析 master playlist，切换到 ${m3u8Url.take(80)}…")
+                            continue
+                        }
+                    }
                     // 解析分片
                     val segments = parseM3u8(m3u8Text)
                     if (segments.isEnd && currentLocation < 0 && segments.items.isEmpty()) {
@@ -1222,6 +1235,16 @@ object LiveRecorder {
         var isEnd = false
         var mapUri = ""
         val lines = text.split("\n").map { it.trim() }
+        // 分片序号必须严格递增：原实现直接用文件名里的数字，遇到非数字名
+        // （seg_00001.ts / PCDN 线路的随机名）全部得到 -1，
+        // 下载循环的 `seg.index > currentLocation || currentLocation < 0` 恒真
+        // → 每轮把全部分片重复下载一遍，文件无限膨胀
+        var lastIdx = -1L
+        fun nextIndex(parsed: Long?): Long {
+            val v = if (parsed != null && parsed > lastIdx) parsed else lastIdx + 1
+            lastIdx = v
+            return v
+        }
         var i = 0
         while (i < lines.size) {
             val line = lines[i]
@@ -1235,7 +1258,7 @@ object LiveRecorder {
                     // 下一行是分片名
                     val name = lines.getOrNull(i + 1)?.trim() ?: ""
                     if (name.isNotEmpty() && !name.startsWith("#")) {
-                        val idx = name.substringBefore('.').toLongOrNull() ?: -1
+                        val idx = nextIndex(name.substringBefore('.').toLongOrNull())
                         val ext = name.substringAfterLast('.', "fmp4")
                         items.add(M3u8Segment(idx, name, ext))
                         i++
@@ -1245,7 +1268,7 @@ object LiveRecorder {
                     // 直接文件名行（部分 m3u8 无 EXTINF）
                     if (line.isNotEmpty() && !line.startsWith("#") &&
                         line.first().isDigit() && !items.any { it.fileName == line }) {
-                        val idx = line.substringBefore('.').toLongOrNull() ?: -1
+                        val idx = nextIndex(line.substringBefore('.').toLongOrNull())
                         val ext = line.substringAfterLast('.', "fmp4")
                         items.add(M3u8Segment(idx, line, ext))
                     }

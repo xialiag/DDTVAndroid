@@ -147,10 +147,17 @@ class LiveService : Service() {
     /** 以 mediaPlayback 类型启动前台（带类型以配合 MediaSession，符合 Android 14+ FGS 类型校验） */
     private fun startForegroundCompat() {
         val notif = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        } else {
-            startForeground(NOTIFICATION_ID, notif)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            } else {
+                startForeground(NOTIFICATION_ID, notif)
+            }
+        } catch (e: Exception) {
+            // Android 14+ 在开机/升级拉起时可能拒绝 mediaPlayback（compileSdk 33 下
+            // 无法声明 specialUse 兜底）。至少留一条可诊断的日志，而不是只有系统异常
+            Logger.e("Service", "前台服务启动失败: ${e.javaClass.simpleName}: ${e.message}")
+            throw e
         }
     }
 

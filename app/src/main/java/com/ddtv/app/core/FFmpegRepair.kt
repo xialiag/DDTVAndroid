@@ -88,8 +88,9 @@ object FFmpegRepair {
         val output = outputFor(input, mode)
         val target = File(output)
         if (!File(input).exists()) { onDone(null, "文件不存在"); return }
-        // 目标已存在则跳过（幂等）
-        if (target.exists() && target.length() > 0) { onDone(output, ""); return }
+        // 目标已存在则跳过（幂等）。长度下限 64KB：进程被杀留下的半截文件
+        // 通常只有几 KB~几十 KB，直接判"完成"会让坏文件永久留存且无法重跑
+        if (target.exists() && target.length() > 64 * 1024) { onDone(output, ""); return }
         // 与同步 repair 共用同一去重集合：三个提交源（启动补转/UI/批量扫描）可能对同一文件重复入队，
         // worker 串行执行但 repairAsync 不阻塞，不去重会让两个 FFmpeg 用 -y 并发写同一个 mp4。
         if (!active.add(output)) {
