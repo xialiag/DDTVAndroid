@@ -15,6 +15,9 @@ object LiveStreamServer {
     @Volatile private var server: ServerSocket? = null
     @Volatile private var running = false
     private val activeConns = java.util.concurrent.atomic.AtomicInteger(0)
+    /** 活动连接：stop() 时逐个 close。Socket 没有写超时，对端不读时 writeChunk 会
+     *  永久阻塞，只能靠主动关闭来打断 */
+    private val connections = java.util.Collections.synchronizedSet(HashSet<java.net.Socket>())
     /** 连接全部断开后多久自动关闭端口（重连窗口内保持可用，避免频繁起停） */
     private const val IDLE_CLOSE_MS = 60_000L
     @Volatile var port: Int = 0
@@ -41,8 +44,12 @@ object LiveStreamServer {
             while (running) {
                 val sock = try { ss.accept() } catch (_: Exception) { break }
                 activeConns.incrementAndGet()
+                connections.add(sock)
                 Thread({
-                    try { handle(sock) } finally { activeConns.decrementAndGet() }
+                    try { handle(sock) } finally {
+                        activeConns.decrementAndGet()
+                        connections.remove(sock)
+                    }
                 }, "LiveStreamConn").apply { isDaemon = true; start() }
             }
         }, "LiveStreamServer").apply { isDaemon = true; start() }
@@ -66,11 +73,18 @@ object LiveStreamServer {
         port
     }
 
-    fun stop() {
+    fun stop() = synchronized(this) {
+        // 与 ensureStarted 互斥：否则并发下可能出现 "running=false 但 server 已重建"
+        // 或 port 被读写交错，导致 urlFor() 返回 0 端口
         running = false
         try { server?.close() } catch (_: Exception) {}
         server = null
         port = 0
+        idleSince = 0L
+        try {
+            connections.toList().forEach { c -> try { c.close() } catch (_: Exception) {} }
+            connections.clear()
+        } catch (_: Exception) {}
     }
 
     /** 播放地址 */
@@ -78,6 +92,7 @@ object LiveStreamServer {
 
     private fun handle(sock: Socket) {
         var reader: LiveStreamRelay.Reader? = null
+        var lastRecCheckAt = 0L
         try {
             sock.soTimeout = 30_000
             val head = readRequestHead(sock) ?: return
@@ -121,9 +136,19 @@ object LiveStreamServer {
                 } else {
                     // 录制已结束且无新数据 → 立即收尾（主动发 0-length chunk，
                     // 避免播放器干等 readTimeout 十几秒才报错重连）
-                    if (LiveStreamRelay.isEnded(roomId) || !LiveRecorder.isRecordingRoom(roomId)) {
+                    if (LiveStreamRelay.isEnded(roomId)) {
                         Logger.i("Relay", "录制已结束，关闭监听连接 room=$roomId")
                         break
+                    }
+                    // isRecordingRoom 要拿录制线程的 running 锁：40ms 一次 × N 房间会与
+                    // 录制热路径争用。这里节流到 1 秒一次（isEnded 已覆盖正常收尾）。
+                    val now = System.currentTimeMillis()
+                    if (now - lastRecCheckAt >= 1000L) {
+                        lastRecCheckAt = now
+                        if (!LiveRecorder.isRecordingRoom(roomId)) {
+                            Logger.i("Relay", "录制已停止，关闭监听连接 room=$roomId")
+                            break
+                        }
                     }
                     Thread.sleep(POLL_MS)
                 }

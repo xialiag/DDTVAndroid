@@ -34,6 +34,8 @@ object DebugServer {
     @Volatile private var server: ServerSocket? = null
     @Volatile private var running = false
     private val activeConns = java.util.concurrent.atomic.AtomicInteger(0)
+    /** 活动连接：stop() 时逐个 close，避免 SSE/长轮询在关闭后仍占名额与线程 */
+    private val connections = java.util.Collections.synchronizedSet(HashSet<java.net.Socket>())
     @Volatile private var allowLan = false
     private val lock = Any()
 
@@ -124,6 +126,12 @@ object DebugServer {
         running = false
         try { server?.close() } catch (_: Exception) {}
         server = null
+        // 主动关闭所有已建立的连接：SSE 与 /logs?after= 长轮询会阻塞在读/写上，
+        // 仅关 ServerSocket 不会打断它们，重新开启后这些僵尸连接继续占名与线程
+        try {
+            connections.toList().forEach { c -> try { c.close() } catch (_: Exception) {} }
+            connections.clear()
+        } catch (_: Exception) {}
         Logger.i("Debug", "调试服务器已关闭")
     }
 
@@ -329,6 +337,10 @@ object DebugServer {
         // ?after=<seq>:增量 + 长轮询(最多挂起 15s);?tail=<n>:最近 n 条
         val after = query.substringAfter("after=", "").substringBefore('&').toLongOrNull()
         if (after != null) {
+            // 客户端游标已超过当前最大序号（典型：内存日志被清空后、或进程重启后扫描脚本
+            // 带着旧的大 seq 重连）。此时 since() 永远为空，直接返回而不是挂起 15 秒，
+            // 避免监控侧表现为"清空日志后静默停更"。
+            if (after >= Logger.maxSeq()) return "[]"
             val deadline = System.currentTimeMillis() + POLL_HOLD_MS
             while (System.currentTimeMillis() < deadline) {
                 val logs = Logger.since(after)

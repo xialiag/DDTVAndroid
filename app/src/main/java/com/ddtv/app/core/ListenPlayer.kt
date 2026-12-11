@@ -182,7 +182,15 @@ object ListenPlayer {
                         when (state) {
                             Player.STATE_READY -> { reconnectCount = 0; Logger.i("Listen", "[player] 播放就绪(READY) room=$roomId"); notify(roomId, true, "正在收听") }
                             Player.STATE_BUFFERING -> notify(roomId, true, "缓冲中…")
-                            Player.STATE_ENDED -> { if (s == seq) { notify(roomId, false, "直播已结束"); releaseAndClear() } }
+                            Player.STATE_ENDED -> {
+                                if (s == seq) {
+                                    // 复用中继时，流结束可能只是"录制被停止"，直播本身还在。
+                                    // 统一报"直播已结束"会误导用户（也不会再去点听直播）。
+                                    val liveStillOn = RoomManager.getRoom(roomId)?.liveStatus == 1
+                                    notify(roomId, false, if (liveStillOn) "录制已停止，收听结束" else "直播已结束")
+                                    releaseAndClear()
+                                }
+                            }
                             else -> {}
                         }
                     }
@@ -192,7 +200,8 @@ object ListenPlayer {
                         if (s != seq) return
                         // 复用录制流且录制已结束 → 不再重连（否则会空等 readTimeout 后反复失败）
                         if (LiveStreamRelay.isEnded(roomId) && !LiveRecorder.isRecordingRoom(roomId)) {
-                            notify(roomId, false, "录制已结束，收听结束")
+                            val liveStillOn = RoomManager.getRoom(roomId)?.liveStatus == 1
+                            notify(roomId, false, if (liveStillOn) "录制已停止，收听结束" else "直播已结束")
                             releaseAndClear()
                             return
                         }

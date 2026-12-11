@@ -294,6 +294,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // 可见性同步：onStart 已调用一次，这里再调一次是幂等的。
+        // singleTask + 桌面图标复用时，某些 ROM 只走 onNewIntent→onResume，
+        // 若 appVisible 停留在 false，看门狗会直接 continue → JS 卡死自愈失效。
+        bridge.onAppVisible()
         // 重新应用屏幕常亮：部分 ROM 在切后台/回前台后可能丢失窗口 flag
         bridge.reapplyKeepScreenOn()
         if (!permissionRequested) {

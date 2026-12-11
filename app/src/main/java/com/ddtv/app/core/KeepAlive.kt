@@ -39,7 +39,12 @@ object KeepAlive {
                 .setPersisted(true)                 // 重启后仍生效（需 RECEIVE_BOOT_COMPLETED）
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_NONE)
                 .build()
-            js.schedule(info)
+            val rc = js.schedule(info)
+            // 必须检查返回值：Android 12+ Doze 配额耗尽或系统拒绝时返回 FAILURE，
+            // 原实现完全忽略 → 保活能力静默消失，用户以为开着实际没有
+            if (rc != JobScheduler.RESULT_SUCCESS) {
+                Logger.w("KeepAlive", "注册保活任务失败 rc=$rc（系统拒绝或配额耗尽）")
+            }
         } catch (e: Exception) {
             Logger.w("KeepAlive", "注册保活任务失败: ${e.message}")
         }

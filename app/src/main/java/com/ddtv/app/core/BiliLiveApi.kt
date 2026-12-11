@@ -841,11 +841,16 @@ object BiliLiveApi {
         return try {
             val body = Http.get("$MAIN_DOMAIN/x/web-interface/nav")
             val obj = JSONObject(body)
-            if (obj.optInt("code") != 0) {
-                Logger.d("Api", "nav code=${obj.optInt("code")} msg=${obj.optString("message")}，未登录")
-                return NavLoginState.LoggedOut
+            val code = obj.optInt("code")
+            if (code != 0) {
+                Logger.d("Api", "nav code=$code msg=${obj.optString("message")}")
+                // 只有 -101 才是"确实未登录"。风控(-352)/限流(-509)/拦截(-412)/服务端错误
+                // 一律按"无法判断"处理 —— 否则一次网络抖动就会把用户静默登出
+                // （cookie 被清、弹幕/小心心/关注全失效，且故障完全无声）。
+                return if (code == -101) NavLoginState.LoggedOut else NavLoginState.Error
             }
-            val d = obj.optJSONObject("data") ?: return NavLoginState.LoggedOut
+            // code==0 却没有 data 属异常响应，同样不判登出
+            val d = obj.optJSONObject("data") ?: return NavLoginState.Error
             val isLogin = d.opt("isLogin")?.toString()?.equals("true", ignoreCase = true) == true ||
                 d.optInt("isLogin", 0) == 1
             if (!isLogin) {

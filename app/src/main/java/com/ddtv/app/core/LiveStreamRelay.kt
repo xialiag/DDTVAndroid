@@ -64,15 +64,24 @@ object LiveStreamRelay {
     private val lock = Any()
 
     fun begin(roomId: Long) {
-        synchronized(lock) { rooms.getOrPut(roomId) { RoomStream() } }
+        synchronized(lock) {
+            val old = rooms[roomId]
+            // 已结束的残留对象一律重建，避免带着上一段的 ended/seq header/
+            // 关键帧偏移进入新分段（分辨率或编码参数可能已经变化）
+            if (old == null || old.ended) rooms[roomId] = RoomStream()
+        }
     }
 
     fun end(roomId: Long) {
         synchronized(lock) {
             val s = rooms[roomId] ?: return
             s.ended = true
-            if (s.activeReaders.isEmpty()) rooms.remove(roomId)
-            else s.chunks.clear().also { s.chunkStarts.clear() }
+            // 无条件移除：若保留对象，下一次 begin() 会 getOrPut 拿到这个
+            // ended=true 的旧对象，重新开录后 isEnded() 仍为 true，
+            // 监听端会被立刻断开（"重新开始录制后听直播连不上"）。
+            // 旧读者的 poll 会因为 rooms 里没有对象而读到空数据，随后由
+            // isEnded()==true 正常收尾，路径自洽。
+            rooms.remove(roomId)
         }
     }
 
@@ -87,14 +96,14 @@ object LiveStreamRelay {
      */
     fun feed(roomId: Long, buf: ByteArray, off: Int, len: Int) {
         if (len <= 0) return
-        val s = rooms[roomId] ?: return
-        // 注意：不能因为 "暂时没有读者" 就不缓冲。
-        // 听直播是"先点收听、播放器再连"的时序，若只在有读者时缓冲，
-        // 播放端 attach 时缓冲区是空的 → 只能从下一块开始，首包要等关键帧（数秒无反应）。
-        // 这里始终保留最近 MAX_BUFFER_BYTES，房间级上限由淘汰保证；停止录制时 end() 释放。
         val copy = ByteArray(len)
         System.arraycopy(buf, off, copy, 0, len)
         synchronized(lock) {
+            // 必须在锁内取对象：end()/begin() 会在锁内 remove/replace 同一 key。
+            // 若在锁外取，可能拿到已被移除的旧对象，这批字节写进旧对象后
+            // 新对象永远收不到数据 → 录着录着听直播就坏（且无 FLV 头）。
+            val s = rooms[roomId] ?: return
+            if (s.ended) return
             if (s.flvHeader == null && len >= 13 &&
                 copy[0] == 'F'.code.toByte() && copy[1] == 'L'.code.toByte() && copy[2] == 'V'.code.toByte()) {
                 s.flvHeader = copy.copyOf(13)
@@ -105,24 +114,23 @@ object LiveStreamRelay {
             s.chunks.addLast(copy)
             s.chunkStarts.addLast(freshAbs)
             s.endAbs = freshAbs + len
-            // 淘汰到上限；若已有更近的关键帧，也可以把关键帧之前的数据一起丢
-            // （播放端只会从最近关键帧开始播放，更早的数据永远用不到）
+            // 只按容量淘汰。不要"因为出现更新的关键帧就丢旧数据"——
+            // 那会让正在缓冲的读者（ExoPlayer 会预读几十秒）突然落后、频繁重连。
             while (s.chunks.size > 1) {
                 val firstSize = s.chunks.first().size
-                val firstEnd = s.startAbs + firstSize
                 val overSize = s.endAbs - s.startAbs > MAX_BUFFER_BYTES
-                // 关键帧之前的整块可以安全丢弃（播放端永远从关键帧起播）；
-                // 但**绝不能**丢到关键帧本身之后，否则残留窗口里没有可起播的起点。
-                // 只按容量淘汰；不再"因为出现更新的关键帧就丢弃旧数据"——
-                // 那样会让正在缓冲的读者（ExoPlayer 会预读几十秒）突然落后，频繁断连重连。
                 val minReaderOffset = s.activeReaders.minOfOrNull { it.offset } ?: Long.MAX_VALUE
-                // 仍被读者需要的字节绝不丢弃：否则该读者读到"空洞"，FLV tag 链断裂
-                val neededByReader = firstEnd > minReaderOffset
-                // 读者卡死时不能让缓冲无限增长：超过硬上限就放弃保护该读者，
-                // 让它在下一次 poll 时被判定"落后"并重连。
-                val hardCap = MAX_BUFFER_BYTES * 2
-                val beyondHardCap = s.endAbs - s.startAbs > hardCap
-                if (!overSize || (neededByReader && !beyondHardCap)) break
+                // 只保护"还没落后太多"的读者：
+                // 原判据 firstEnd > minReaderOffset 在有读者时恒为真（读者通常紧跟写入端），
+                // 于是只有超过 12MB 硬顶才肯淘汰，单房间稳态占用是设计值的 2 倍（多房间叠加易触发 LMK）。
+                // 现在：读者滞后 < 半个上限才保护；滞后过大说明它读不过来，由 poll 返回 null 让它重连。
+                val readerLag = if (minReaderOffset == Long.MAX_VALUE) 0L else (s.endAbs - minReaderOffset)
+                val protectReader = minReaderOffset != Long.MAX_VALUE && readerLag < MAX_BUFFER_BYTES / 2
+                // 注意：不要为"包含关键帧的块"设永久保护。
+                // 关键帧会不断被新的 IDR 取代，若死守旧块会导致 startAbs 永不前进、
+                // 缓冲无界增长，且 attach 会被旧偏移拖住。
+                // 起播点由 attach() 的"音频 tag > 关键帧"逻辑保证，不需要在这里介入。
+                if (!overSize || protectReader) break
                 s.startAbs += firstSize
                 s.chunks.removeFirst()
                 s.chunkStarts.removeFirst()
@@ -154,6 +162,10 @@ object LiveStreamRelay {
         var pos = 0
         // 流首部的 FLV 头（9 字节 header + 4 字节 prevTagSize0）不是 tag，
         // 若不跳过，"F"(0x46) 处 type 判定失败会逐字节扫，导致后续 tag 全部错位、关键帧识别不到
+        // 只有流首块（绝对偏移 0）才跳过 FLV 头。
+        // 注意不能用 "s.flvHeader == null" 作条件：feed() 在调用 parseTags 之前
+        // 就已经把 flvHeader 赋好值了，那样条件恒为 false，会把流头当 tag 解析，
+        // 后续所有 tag 全部错位（表现为监听端 15 秒超时 / 无声）。
         if (baseAbs == 0L && data.size >= 13 &&
             data[0] == 'F'.code.toByte() && data[1] == 'L'.code.toByte() && data[2] == 'V'.code.toByte()) {
             pos = 13
@@ -211,16 +223,19 @@ object LiveStreamRelay {
         val from = fromAbs.coerceAtLeast(s.startAbs).coerceAtMost(s.endAbs)
         if (from >= s.endAbs) return ByteArray(0)
         val out = ByteArrayOutputStream((s.endAbs - from).toInt().coerceAtMost(1 shl 20))
+        // 先转数组再按下标访问：ArrayDeque.elementAt 是 O(n)，
+        // 循环里嵌套调用会退化成 O(n²)（网络慢、read 返回小片段时 chunk 数可达上千）
+        val chunks = s.chunks.toTypedArray()
+        val starts = LongArray(s.chunkStarts.size) { s.chunkStarts.elementAt(it) }
         var idx = 0
         var chunkStart = s.startAbs
-        // 跳过不含 from 的块
-        for (i in s.chunkStarts.indices) {
-            chunkStart = s.chunkStarts.elementAt(i)
-            if (chunkStart + s.chunks.elementAt(i).size > from) { idx = i; break }
+        for (i in starts.indices) {
+            chunkStart = starts[i]
+            if (chunkStart + chunks[i].size > from) { idx = i; break }
         }
         var skip = (from - chunkStart).coerceAtLeast(0).toInt()
-        for (i in idx until s.chunks.size) {
-            val c = s.chunks.elementAt(i)
+        for (i in idx until chunks.size) {
+            val c = chunks[i]
             val start = if (i == idx) skip else 0
             if (start < c.size) out.write(c, start, c.size - start)
         }

@@ -46,7 +46,11 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             val f = File(path).canonicalFile
             val root = dir.canonicalPath
             if (!f.path.startsWith(root + File.separator)) return false
-            f.name.matches(Regex("(ddtv_[0-9]+\\.log|crash_[0-9_]\\.+txt)"))
+            // 必须覆盖三类实际产物：
+            //   ddtv_YYYYMMDD.log        每日滚动日志（Logger 写）
+            //   ddtv_log_YYYYMMDD_HHmmss.txt  设置页「保存日志」导出
+            //   crash_*.txt              崩溃日志
+            f.name.matches(Regex("(ddtv_[0-9]+\\.log|ddtv_log_[0-9_]+\\.txt|crash_.+\\.txt)"))
         } catch (_: Exception) { false }
     }
 
@@ -835,6 +839,9 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
 
     @JavascriptInterface
     fun remuxFile(path: String): String {
+        // 与其它文件类桥方法一致：只允许录制目录内。否则配合 repairDeleteSource
+        // 可在任意目录生成/删除文件（FFmpeg 会把产物写到源文件同目录）。
+        if (!isRecordPath(path)) return """{"code":-1,"msg":"非法路径"}"""
         return try {
             val f = java.io.File(path)
             if (!f.exists()) return """{"code":-1,"msg":"文件不存在"}"""
@@ -1016,11 +1023,13 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
                 val finalPath = out ?: path
                 webView.post {
                     if (out != null && java.io.File(out).exists()) {
-                        pushToJs("""{"type":"toast","msg":"修复完成，开始播放","level":"ok"}""")
+                        pushToJs(JSONObject().apply { put("type", "toast"); put("msg", "修复完成，开始播放"); put("level", "ok") })
                     } else {
-                        pushToJs("""{"type":"toast","msg":"文件损坏，无法修复，尝试直接播放","level":"warn"}""")
+                        pushToJs(JSONObject().apply { put("type", "toast"); put("msg", "文件损坏，无法修复，尝试直接播放"); put("level", "warn") })
                     }
-                    openPlayer(finalPath)
+                    if (!openPlayer(finalPath)) {
+                        pushToJs(JSONObject().apply { put("type", "toast"); put("msg", "无法打开播放器（文件可能已被删除）"); put("level", "err") })
+                    }
                     pushToJs("""{"type":"files_changed"}""")  // 刷新文件列表（修复产物已生成）
                 }
             }, "PlayFix").apply { isDaemon = true; start() }
@@ -1046,19 +1055,33 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     }
 
     /** 用系统播放器打开本地视频 */
-    private fun openPlayer(path: String) {
-        val f = java.io.File(path)
-        val uri = androidx.core.content.FileProvider.getUriForFile(context, "com.ddtv.app.fileprovider", f)
-        val mime = when {
-            path.endsWith(".mp4") -> "video/mp4"
-            path.endsWith(".flv") -> "video/x-flv"
-            else -> "video/*"
+    /**
+     * 用系统播放器打开文件。
+     * 必须自带 try/catch：调用点之一在 webView.post{} 里（不受外层 try 保护），
+     * 文件被外部删除时 FileProvider 抛 IllegalArgumentException、
+     * 或系统无可用播放器时抛 ActivityNotFoundException，都会直接崩主线程。
+     * @return 是否成功拉起
+     */
+    private fun openPlayer(path: String): Boolean {
+        return try {
+            val f = java.io.File(path)
+            if (!f.exists()) return false
+            val uri = androidx.core.content.FileProvider.getUriForFile(context, "com.ddtv.app.fileprovider", f)
+            val mime = when {
+                path.endsWith(".mp4") -> "video/mp4"
+                path.endsWith(".flv") -> "video/x-flv"
+                else -> "video/*"
+            }
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (e: Exception) {
+            Logger.w("Bridge", "打开播放器失败: ${e.javaClass.simpleName}: ${e.message}")
+            false
         }
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, mime)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        context.startActivity(intent)
     }
 
     // ============ 账号 ============
@@ -1285,6 +1308,11 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     /** 查询权限状态：type = notification | storage | battery */
     @JavascriptInterface
     fun getPermissionStatus(type: String): String {
+        // 未知类型要明确报错：原实现落到 else->false，前端会把拼错的 type
+        // 当成"权限未授予"并引导用户去授权一个不存在的权限
+        if (type !in setOf("notification", "storage", "battery", "standby")) {
+            return JSONObject().apply { put("code", -1); put("msg", "未知权限类型: $type") }.toString()
+        }
         val granted = try {
             when (type) {
                 "notification" -> {

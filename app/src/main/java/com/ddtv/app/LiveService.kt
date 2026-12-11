@@ -281,7 +281,13 @@ class LiveService : Service() {
             // 未登录且本地无保存的登录 cookie：无需校验（不打扰未登录用户）
             if (!AccountManager.isLoggedIn() && !AccountManager.hasSavedCookie()) return
             // 内存无账号但本地有 cookie（如启动时网络异常）：checkLoginValid 内会尝试恢复
+            val prefs = getSharedPreferences("ddtv_settings", MODE_PRIVATE)
             if (!AccountManager.checkLoginValid()) {
+                // 冷却 12 小时：否则每 30 分钟复查一次就弹一次，用户主动登出后会被反复打扰
+                val last = prefs.getLong("login_invalid_notified_at", 0L)
+                val now = System.currentTimeMillis()
+                if (last != 0L && now - last < 12 * 3600 * 1000L) return
+                prefs.edit().putLong("login_invalid_notified_at", now).apply()
                 Logger.w("Service", "登录态校验失败，通知重新登录")
                 val nm = getSystemService(NotificationManager::class.java)
                 val intent = Intent(this, MainActivity::class.java)
@@ -298,6 +304,11 @@ class LiveService : Service() {
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
                     .build()
                 nm.notify(REMIND_BASE_ID + 999, n)
+            } else {
+                // 登录恢复正常：清除冷却，下次真实失效时能立即提醒
+                if (prefs.getLong("login_invalid_notified_at", 0L) != 0L) {
+                    prefs.edit().remove("login_invalid_notified_at").apply()
+                }
             }
         } catch (e: Exception) {
             Logger.w("Service", "登录态检测异常: ${e.message}")
