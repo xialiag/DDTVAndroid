@@ -76,12 +76,11 @@ object LiveStreamRelay {
         synchronized(lock) {
             val s = rooms[roomId] ?: return
             s.ended = true
-            // 无条件移除：若保留对象，下一次 begin() 会 getOrPut 拿到这个
-            // ended=true 的旧对象，重新开录后 isEnded() 仍为 true，
-            // 监听端会被立刻断开（"重新开始录制后听直播连不上"）。
-            // 旧读者的 poll 会因为 rooms 里没有对象而读到空数据，随后由
-            // isEnded()==true 正常收尾，路径自洽。
-            rooms.remove(roomId)
+            // 有读者时保留对象：让播放端把窗口内已缓冲的数据吐完再收尾。
+            // 立即 remove 会让 poll 立刻读到空数组，server 以为"无数据+已结束"
+            // 就断开连接，用户听到的是"戛然而止"（丢掉最多 6MB ≈ 40 秒音频）。
+            // 无读者时可以直接移除（begin() 会重建，避免 ended 状态残留）。
+            if (s.activeReaders.isEmpty()) rooms.remove(roomId)
         }
     }
 
@@ -96,14 +95,17 @@ object LiveStreamRelay {
      */
     fun feed(roomId: Long, buf: ByteArray, off: Int, len: Int) {
         if (len <= 0) return
-        val copy = ByteArray(len)
-        System.arraycopy(buf, off, copy, 0, len)
         synchronized(lock) {
             // 必须在锁内取对象：end()/begin() 会在锁内 remove/replace 同一 key。
             // 若在锁外取，可能拿到已被移除的旧对象，这批字节写进旧对象后
             // 新对象永远收不到数据 → 录着录着听直播就坏（且无 FLV 头）。
             val s = rooms[roomId] ?: return
             if (s.ended) return
+            // 无收听者且缓冲已满：这批数据入队后会被立刻淘汰，省掉一次 80KB 分配+拷贝
+            // （录像热路径，与 fos.write 同线程；多房间并发时叠加明显）
+            if (s.activeReaders.isEmpty() && s.endAbs - s.startAbs >= MAX_BUFFER_BYTES) return
+            val copy = ByteArray(len)
+            System.arraycopy(buf, off, copy, 0, len)
             if (s.flvHeader == null && len >= 13 &&
                 copy[0] == 'F'.code.toByte() && copy[1] == 'L'.code.toByte() && copy[2] == 'V'.code.toByte()) {
                 s.flvHeader = copy.copyOf(13)
@@ -341,6 +343,7 @@ object LiveStreamRelay {
      * 此时返回 [RESYNC] 标记，让上层断开并重新 attach（从新关键帧重新起播）。
      */
     fun poll(r: Reader): ByteArray? {
+        // 对象已移除（无读者时 end() 会这么做）：返回空，由 server 的 isEnded 判断收尾
         val s = rooms[r.roomId] ?: return ByteArray(0)
         synchronized(lock) {
             if (r.offset < s.startAbs) {

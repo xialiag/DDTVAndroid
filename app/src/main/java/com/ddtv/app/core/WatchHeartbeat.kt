@@ -44,7 +44,16 @@ object WatchHeartbeat {
         if (!RoomManager.settings.heartbeatGlobal) return
         // 锁内 check-创建，避免并发 register 同一房间启动孤儿会话。
         synchronized(sessionLock) {
-            if (sessions.containsKey(roomId)) return
+            val existing = sessions[roomId]
+            if (existing != null) {
+                // 同一房间已存在会话：主播 uid 没变就复用；变了（换人/uid 抖动）必须重建，
+                // 否则旧会话会继续用旧 anchorUid 上报（观看时长记到上一个主播头上），
+                // 且轮询补位看到 isActive=true 永远不会纠正。
+                if (existing.anchorUid == anchorUid) return
+                existing.stopFlag.set(true)
+                try { existing.thread?.interrupt() } catch (_: Exception) {}
+                sessions.remove(roomId)
+            }
             val session = Session(roomId, anchorUid)
             sessions[roomId] = session
             session.thread = Thread({ run(session) }, "Heartbeat-$roomId").also { it.isDaemon = true; it.start() }
@@ -56,12 +65,20 @@ object WatchHeartbeat {
     fun isActive(roomId: Long): Boolean = sessions.containsKey(roomId)
 
     fun unregister(roomId: Long) {
-        synchronized(sessionLock) { sessions.remove(roomId) }?.let { it.stopFlag.set(true) }
+        synchronized(sessionLock) { sessions.remove(roomId) }?.let {
+            it.stopFlag.set(true)
+            // 中断 sleep：否则线程要等一个完整 interval（默认 60s）才发现已停止，
+            // 期间继续用（可能已清空的）cookie 发请求，反而增加风控风险
+            try { it.thread?.interrupt() } catch (_: Exception) {}
+        }
     }
 
     fun stopAll() {
         synchronized(sessionLock) {
-            sessions.values.forEach { it.stopFlag.set(true) }
+            sessions.values.forEach {
+                it.stopFlag.set(true)
+                try { it.thread?.interrupt() } catch (_: Exception) {}
+            }
             sessions.clear()
         }
     }

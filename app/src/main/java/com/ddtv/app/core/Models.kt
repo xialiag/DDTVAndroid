@@ -117,7 +117,10 @@ data class RoomCard(
     var livePopularity: Long = 0,  // 弹幕通道人气
     var danmakuCount: Int = 0,
     var lastError: String = "",
-    var files: MutableList<String> = mutableListOf(),  // 本次直播文件
+    // 并发容器：录制线程 add/remove，桥层/DebugServer 在其它线程 JSONArray(files) 迭代，
+    // 普通 ArrayList 会抛 ConcurrentModificationException（表现为 room_update 静默丢失、
+    // 调试面板 /rooms 返回 500）。写入频率是"每分段一次"，COW 的读性能正好匹配。
+    var files: MutableList<String> = java.util.concurrent.CopyOnWriteArrayList(),  // 本次直播文件
     var manualStop: Boolean = false,  // 手动停止录制标记：直播不断时轮询不自动重启（自动录制开关仍生效于下轮开播）
 ) {
     /**

@@ -113,11 +113,7 @@ object AccountManager {
                             account = null
                             Http.cookie = ""
                             // 重新注入 buvid 指纹,保留匿名访问能力
-                            val spi = BiliLiveApi.getSpi()
-                            if (spi != null) Http.cookie = buildString {
-                                if (spi.first.isNotEmpty()) append("buvid3=").append(spi.first)
-                                if (spi.second.isNotEmpty()) append("; buvid4=").append(spi.second)
-                            }
+                            injectAnonymousFingerprint()
                         }
                         BiliLiveApi.NavLoginState.Error -> {
                             val enriched = enrichAccount(acc)
@@ -204,6 +200,7 @@ object AccountManager {
                 removeType()
                 account = null
                 Http.cookie = ""
+                injectAnonymousFingerprint()
                 listener?.onLoginStateChanged(null)
                 false
             }
@@ -344,11 +341,27 @@ object AccountManager {
     // ============ 退出 ============
 
     /** 退出登录(清空登录态 + 指纹保留) */
+    /**
+     * 注入匿名 buvid 指纹（未登录/登出后依然保留匿名访问能力）。
+     * 否则登出后所有匿名接口（room_init/status/getDanmuInfo）都退化成无指纹裸请求，
+     * -352 风控概率显著上升，表现为"退出登录后弹幕连不上、房间状态每轮都走兜底"。
+     */
+    private fun injectAnonymousFingerprint() {
+        try {
+            val spi = BiliLiveApi.getSpi() ?: return
+            Http.cookie = buildString {
+                if (spi.first.isNotEmpty()) append("buvid3=").append(spi.first)
+                if (spi.second.isNotEmpty()) append("; buvid4=").append(spi.second)
+            }
+        } catch (_: Exception) {}
+    }
+
     fun logout() {
         cancelQrcodeLogin()
         removeType()
         Http.cookie = ""
         account = null
+        injectAnonymousFingerprint()
         // 立即停掉所有观看心跳：否则线程要等到下一轮 X（最长 60s）才发现登录态失效，
         // 期间会用已清空的 Cookie 反复请求，可能触发风控。
         WatchHeartbeat.stopAll()

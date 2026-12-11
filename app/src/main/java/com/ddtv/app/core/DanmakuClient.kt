@@ -43,6 +43,11 @@ class DanmakuClient(private val card: RoomCard) {
         connected = false
         try { ws?.close() } catch (_: Exception) {}
         ws = null
+        // 必须清掉线程句柄：start() 用 isAlive 判重，句柄残留会让"关再开"直接
+        // return 而不建新连接（用户看到开关是开的，实际没有 WS）。
+        // interrupt 让阻塞中的 connectBlocking/sleep 尽快返回。
+        try { connectThread?.interrupt() } catch (_: Exception) {}
+        connectThread = null
         listener?.onStatus(card.roomId, false, "已断开")
     }
 
@@ -82,6 +87,12 @@ class DanmakuClient(private val card: RoomCard) {
         val uri = URI("wss://${server.host}:${server.wssPort}/sub")
         val client = object : WebSocketClient(uri) {
             override fun onOpen(handshakedata: ServerHandshake?) {
+                // 已停止（用户在连接建立瞬间关了弹幕）：立刻关闭，不再推状态/发认证包，
+                // 否则会把"已连接，认证中…"推给 UI 并污染 5 分钟冷却
+                if (stopped) {
+                    try { closeBlocking() } catch (_: Exception) {}
+                    return
+                }
                 Logger.i("Danmaku", "[${card.roomId}] 弹幕连接成功 $uri")
                 // 认证完成后(收到 op=8 code=0)才算真正连上并启动心跳，避免"半连接"状态
                 card.danmakuCount = 0

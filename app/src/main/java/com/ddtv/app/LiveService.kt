@@ -276,10 +276,24 @@ class LiveService : Service() {
      * 登录失效检测（对应原版 LoginFailureEvent + SMTP 登录失效提醒）：
      * 由 startLoginCheckLoop 每 30 分钟调用
      */
+    /** 清除"登录态已失效"通知（登录恢复或用户主动登出时） */
+    private fun clearLoginInvalidNotice() {
+        try {
+            getSystemService(NotificationManager::class.java)?.cancel(REMIND_BASE_ID + 999)
+            getSharedPreferences("ddtv_settings", MODE_PRIVATE)
+                .edit().remove("login_invalid_notified_at").apply()
+        } catch (_: Exception) {}
+    }
+
     private fun checkLoginStatus() {
         try {
-            // 未登录且本地无保存的登录 cookie：无需校验（不打扰未登录用户）
-            if (!AccountManager.isLoggedIn() && !AccountManager.hasSavedCookie()) return
+            // 未登录且本地无保存的登录 cookie：无需校验（不打扰未登录用户）。
+            // 同时清掉可能残留在通知栏的"登录态已失效"提醒 —— 用户已主动登出/未登录，
+            // 那条通知既不会再更新也不会自动消失，会一直挂着。
+            if (!AccountManager.isLoggedIn() && !AccountManager.hasSavedCookie()) {
+                clearLoginInvalidNotice()
+                return
+            }
             // 内存无账号但本地有 cookie（如启动时网络异常）：checkLoginValid 内会尝试恢复
             val prefs = getSharedPreferences("ddtv_settings", MODE_PRIVATE)
             if (!AccountManager.checkLoginValid()) {
@@ -305,10 +319,8 @@ class LiveService : Service() {
                     .build()
                 nm.notify(REMIND_BASE_ID + 999, n)
             } else {
-                // 登录恢复正常：清除冷却，下次真实失效时能立即提醒
-                if (prefs.getLong("login_invalid_notified_at", 0L) != 0L) {
-                    prefs.edit().remove("login_invalid_notified_at").apply()
-                }
+                // 登录恢复正常：清掉通知与冷却，下次真实失效时能立即提醒
+                clearLoginInvalidNotice()
             }
         } catch (e: Exception) {
             Logger.w("Service", "登录态检测异常: ${e.message}")

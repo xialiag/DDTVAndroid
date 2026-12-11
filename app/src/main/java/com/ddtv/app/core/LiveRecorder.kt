@@ -181,6 +181,9 @@ object LiveRecorder {
      * 扫描 *_original.flv|mp4 且无对应 *_audio.m4a 的文件，后台提取为 m4a（内部三级容错：完整→容错copy→重编码）。
      * 防抖：每分钟最多执行一次。
      */
+    /** 音频提取进行中的输出路径（补提取线程与录制线程互斥，避免同输入并发写同一 m4a） */
+    private val audioExtractInFlight = java.util.Collections.synchronizedSet(HashSet<String>())
+
     fun extractPendingAudioFiles() {
         val now = System.currentTimeMillis()
         if (now - lastBackfillAt < 60_000) return
@@ -195,10 +198,18 @@ object LiveRecorder {
                         val n = f.name
                         if (n.endsWith("_original.flv") || n.endsWith("_original.mp4")) {
                             val m4a = f.absolutePath.substringBeforeLast('.') + "_audio.m4a"
-                            if (!File(m4a).exists()) {
-                                Logger.i("Recorder", "[${card.name}] 补提取音频: ${f.name}")
-                                val out = FFmpegRemux.extractAudio(f.absolutePath, card.title, card.name)
-                                if (out != null) Logger.i("Recorder", "[${card.name}] 补提取完成: ${File(out).name}")
+                            // 正在录制的文件不碰；同一输出已有提取在跑也不碰
+                            // （录制线程的 afterSegmentFinalized 用同一路径产出 m4a，
+                            //  并发会互相覆盖出被截断的音频、且无任何报错）
+                            if (!File(m4a).exists() && !isFileBeingRecorded(f.absolutePath)
+                                && audioExtractInFlight.add(m4a)) {
+                                try {
+                                    Logger.i("Recorder", "[${card.name}] 补提取音频: ${f.name}")
+                                    val out = FFmpegRemux.extractAudio(f.absolutePath, card.title, card.name)
+                                    if (out != null) Logger.i("Recorder", "[${card.name}] 补提取完成: ${File(out).name}")
+                                } finally {
+                                    audioExtractInFlight.remove(m4a)
+                                }
                             }
                         }
                     }
@@ -324,7 +335,8 @@ object LiveRecorder {
                 when (RoomManager.getLiveStatus(roomId)) {
                     0 -> {
                         Logger.i("Recorder", "[${card.name}] 直播已结束，完成录制")
-                        notifyLiveEnded(roomId, card.files.toList(), "live_ended")
+                        // 用 consume：同一会话只通知一次，避免历史/转封装/m4a 重复
+                        if (task.consumeHadProduct()) notifyLiveEnded(roomId, card.files.toList(), "live_ended")
                         break
                     }
                     // 轮播(2)无流：B站侧 playurl 为空（实测 app-room/web-room 均 EMPTY），
@@ -333,14 +345,14 @@ object LiveRecorder {
                         Logger.w("Recorder", "[${card.name}] 轮播中无可用流，停止录制尝试(等待真实开播)")
                         // 本轮若已录出产物（如开播瞬间拉起、随后转入轮播），必须落历史，
                         // 否则这段文件成为"无人认领"的孤儿（不进历史也不触发转封装）
-                        if (task.hadProduct) notifyLiveEnded(roomId, card.files.toList(), "live_ended")
+                        if (task.consumeHadProduct()) notifyLiveEnded(roomId, card.files.toList(), "live_ended")
                         break
                     }
                     else -> {
                         // 内存显示在播但取不到流：先直连 API 连续确认（残留"开播"缓存时其实就是下播了）
                         if (BiliLiveApi.confirmStopLive(roomId)) {
                             Logger.i("Recorder", "[${card.name}] 直播已结束(确认)，完成录制")
-                            notifyLiveEnded(roomId, card.files.toList(), "live_ended")
+                            if (task.consumeHadProduct()) notifyLiveEnded(roomId, card.files.toList(), "live_ended")
                             break
                         }
                         // 直播中(1)但取不到流：B 站对付费/私密/权限受限直播的实际行为
@@ -425,7 +437,7 @@ object LiveRecorder {
                 // 手动停止也触发结束事件（对应原版 RecEndEvent + History 记录）
                 // 用"本次会话是否产生过产物"判断，而不是当前 files 是否为空：
                 // 最后一段恰因阈值被删除时 files 为空，会导致整场历史/弹幕存档/转封装全部跳过。
-                if (task.hadProduct) notifyLiveEnded(roomId, card.files.toList(), "stopped")
+                if (task.consumeHadProduct()) notifyLiveEnded(roomId, card.files.toList(), "stopped")
                 break
             }
 
@@ -437,7 +449,7 @@ object LiveRecorder {
                     if (task.cancel.get()) break
                     if (r2 == null) {
                         if (RoomManager.getLiveStatus(roomId) == 0) {
-                            notifyLiveEnded(roomId, card.files.toList(), "live_ended")
+                            if (task.consumeHadProduct()) notifyLiveEnded(roomId, card.files.toList(), "live_ended")
                             break
                         }
                         if (!retryDelay(task, 3000)) break
@@ -445,7 +457,7 @@ object LiveRecorder {
                     continue
                 }
                 if (RoomManager.getLiveStatus(roomId) == 0 || BiliLiveApi.confirmStopLive(roomId)) {
-                    notifyLiveEnded(roomId, card.files.toList(), "live_ended")
+                    if (task.consumeHadProduct()) notifyLiveEnded(roomId, card.files.toList(), "live_ended")
                     break
                 }
                 // 下播前节流：15 秒再检测（原版防刷屏）
@@ -465,12 +477,12 @@ object LiveRecorder {
                         continue
                     }
                     Logger.w("Recorder", "[${card.name}] 重试耗尽，结束本次录制")
-                    notifyLiveEnded(roomId, card.files.toList(), "retry_exhausted")
+                    if (task.consumeHadProduct()) notifyLiveEnded(roomId, card.files.toList(), "retry_exhausted")
                     break
                 }
                 "live_ended" -> {
                     Logger.i("Recorder", "[${card.name}] 直播已结束，完成录制")
-                    notifyLiveEnded(roomId, card.files.toList(), "live_ended")
+                    if (task.consumeHadProduct()) notifyLiveEnded(roomId, card.files.toList(), "live_ended")
                     break
                 }
                 "cut" -> {
@@ -958,6 +970,10 @@ object LiveRecorder {
         card.files.add(file)
         card.recMode = "hls"
         markSegmentOpen(card.roomId)
+        // HLS 不喂中继数据（中继只支持 FLV 字节流），但必须显式结束该房间可能残留的中继会话：
+        // 否则上一场 FLV 录制留下的 rooms[roomId]（ended=false）会让听直播 attach 到
+        // 上一场的过期缓冲，用户"听到上一场的声音"。
+        LiveStreamRelay.end(card.roomId)
         saveCoverIfNeeded(card, file)
         Logger.i("Recorder", "[${card.name}] [HLS] 开始录制: $file")
 
@@ -975,7 +991,12 @@ object LiveRecorder {
                 while (!task.cancel.get()) {
                     if (shouldCut(card, segStartLiveTime, segStartTitle, stopWatch.elapsedSec(), bytesForThisSegment)) {
                         stopWatch.stop()
-                        if (finalizeSegment(card, file)) notifySegmentEnd(roomId, afterSegmentFinalized(card, file))
+                        if (finalizeSegment(card, file)) {
+                            // HLS 段定稿同样要标记"本会话有产物"，否则整场 HLS 录制
+                            // 结束时 hadProduct=false → 历史/转封装/m4a 全部被跳过
+                            markHadProduct(roomId)
+                            notifySegmentEnd(roomId, afterSegmentFinalized(card, file))
+                        }
                         return "cut"
                     }
                     // 拉取 m3u8（PCDN 线路走 App 指纹：无 Referer + App UA）
@@ -1088,7 +1109,10 @@ object LiveRecorder {
                             return null
                         }
                         stopWatch.stop()
-                        if (finalizeSegment(card, file)) notifySegmentEnd(roomId, afterSegmentFinalized(card, file))
+                        if (finalizeSegment(card, file)) {
+                            markHadProduct(roomId)
+                            notifySegmentEnd(roomId, afterSegmentFinalized(card, file))
+                        }
                         return "cut"  // 下播由外层 live_status 判定；这里切段让外层重新取流
                     }
                     if (!downloadedAny) {

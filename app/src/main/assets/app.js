@@ -967,10 +967,13 @@ function updateFileListPageSilent() {
   if (state._filesSig === sig) return;
   // 保存滚动位置：全量重建（innerHTML）会把滚动条打回顶部，
   // 录制中每 5s 就重建一次 → 用户正在浏览的列表不断被"弹回最上面"
-  const st = list.scrollTop;
+  // 真正的滚动容器是 #editorBody（app.css: .editor-body{overflow-y:auto}），
+  // .page-list 自身没有 overflow，它的 scrollTop 恒为 0 —— 存错元素等于没保护。
+  const scroller = $('#editorBody');
+  const st = scroller ? scroller.scrollTop : 0;
   list.classList.add('no-anim');
   list.innerHTML = buildFileListHtml();
-  list.scrollTop = st;
+  if (scroller) scroller.scrollTop = st;
   // 重建成功后才记签名：若上面抛异常（脏数据），下次轮询还能重试
   state._filesSig = sig;
   bindFileList(list);
@@ -1862,16 +1865,28 @@ function renderCrashLogs() {
     }
     panel.innerHTML = logs.map(l => {
       const d = new Date(l.time), ts = fmtDate(l.time)+' '+('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2);
-      return `<div class="crash-item" onclick="this.classList.toggle('open')">
+      // 路径/文件名一律走 data-* 属性 + 事件委托：不能用 esc() 拼进内联 onclick 的
+      // JS 字符串字面量 —— esc 只做 HTML 实体转义，属性解析后恢复成原字符，
+      // 而那段此时已被当作 JS 源码，含 ' 或 \ 会破坏语法，按钮静默失效。
+      return `<div class="crash-item" data-file="${esc(l.filename)}" data-path="${esc(l.path)}">
         <div class="crash-head">
           <span class="crash-name">${esc(l.filename)}</span>
           <span class="crash-meta">${ts} · ${(l.size/1024).toFixed(1)}KB</span>
-          <button class="btn btn-sec btn-sm" onclick="event.stopPropagation();shareCrashLog('${esc(l.path)}')">${ic('share',12)} 分享</button>
-          <button class="btn btn-danger-sec btn-sm" onclick="event.stopPropagation();deleteCrashLog('${esc(l.filename)}')">${ic('trash',12)} 删除</button>
+          <button class="btn btn-sec btn-sm" data-act="share">${ic('share',12)} 分享</button>
+          <button class="btn btn-danger-sec btn-sm" data-act="del">${ic('trash',12)} 删除</button>
         </div>
         <pre class="crash-body">${esc(l.content)}</pre>
       </div>`;
     }).join('');
+    panel.onclick = (e) => {
+      const btn = e.target.closest('button[data-act]');
+      const item = e.target.closest('.crash-item');
+      if (!item) return;
+      e.stopPropagation();
+      if (!btn) { item.classList.toggle('open'); return; }
+      if (btn.dataset.act === 'share') shareCrashLog(item.dataset.path);
+      else if (btn.dataset.act === 'del') deleteCrashLog(item.dataset.file);
+    };
   } catch(e) {
     $('#crashPanel').innerHTML = '<div class="detail-empty"><div class="empty-hint-title">加载失败</div>' +
       '<div class="empty-hint-sub">'+esc(e.message||e)+'</div></div>';
@@ -1908,15 +1923,25 @@ function renderLogFiles() {
     }
     panel.innerHTML = files.map(l => {
       const d = new Date(l.time), ts = fmtDate(l.time)+' '+('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2);
-      return `<div class="crash-item" onclick="viewLogFile('${esc(l.filename)}')">
+      // 同上：data-* + 委托，避免把路径拼进内联 JS 字符串
+      return `<div class="crash-item" data-file="${esc(l.filename)}" data-path="${esc(l.path)}">
         <div class="crash-head">
           <span class="crash-name">${esc(l.filename)}</span>
           <span class="crash-meta">${ts} · ${(l.size/1024).toFixed(1)}KB · 点击查看</span>
-          <button class="btn btn-sec btn-sm" onclick="event.stopPropagation();shareLogFile('${esc(l.path)}')">${ic('share',12)} 分享</button>
-          <button class="btn btn-danger-sec btn-sm" onclick="event.stopPropagation();deleteLogFile('${esc(l.filename)}')">${ic('trash',12)} 删除</button>
+          <button class="btn btn-sec btn-sm" data-act="share">${ic('share',12)} 分享</button>
+          <button class="btn btn-danger-sec btn-sm" data-act="del">${ic('trash',12)} 删除</button>
         </div>
       </div>`;
     }).join('');
+    panel.onclick = (e) => {
+      const item = e.target.closest('.crash-item');
+      if (!item) return;
+      const btn = e.target.closest('button[data-act]');
+      if (!btn) { viewLogFile(item.dataset.file); return; }
+      e.stopPropagation();
+      if (btn.dataset.act === 'share') shareLogFile(item.dataset.path);
+      else if (btn.dataset.act === 'del') deleteLogFile(item.dataset.file);
+    };
   } catch(e) {
     $('#logFilePanel').innerHTML = '<div class="detail-empty"><div class="empty-hint-title">加载失败</div>' +
       '<div class="empty-hint-sub">'+esc(e.message||e)+'</div></div>';
@@ -2091,9 +2116,11 @@ function updateRoomListPage() {
   const list = body.querySelector('.page-list');
   if (!list) { renderEditor(); return; }
   list.classList.add('no-anim');
-  const st = list.scrollTop;
+  // 同上：滚动容器是 #editorBody
+  const scroller = body;   // body 就是 $('#editorBody')
+  const st = scroller ? scroller.scrollTop : 0;
   list.innerHTML = buildRoomListHtml();
-  list.scrollTop = st;
+  if (scroller) scroller.scrollTop = st;
   bindRoomList(list);
 }
 function refreshRoomById(rid) {

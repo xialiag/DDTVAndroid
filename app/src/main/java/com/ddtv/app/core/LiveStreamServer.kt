@@ -94,8 +94,11 @@ object LiveStreamServer {
         var reader: LiveStreamRelay.Reader? = null
         var lastRecCheckAt = 0L
         try {
-            sock.soTimeout = 30_000
+            // 握手阶段只需要几毫秒：给 5 秒足够（ServerSocket backlog=4，
+            // 半开连接若卡 30 秒会占满 accept 队列，正常收听请求排不进来）
+            sock.soTimeout = 5_000
             val head = readRequestHead(sock) ?: return
+            sock.soTimeout = 30_000
             val firstLine = head.lineSequence().firstOrNull() ?: return
             val path = firstLine.split(" ").getOrNull(1) ?: "/"
             if (!path.startsWith("/live")) {
@@ -107,6 +110,9 @@ object LiveStreamServer {
 
             val attached = waitForStream(roomId)
             if (attached == null) { respondError(sock, 503, "该房间当前无录制流"); return }
+            // stop() 可能刚在 waitForStream 期间发生：此时 socket 已被关闭，
+            // 再写 200 响应头会抛 IOException（客户端看到"连接重置"而非明确状态）
+            if (!running) { LiveStreamRelay.detach(attached.first); return }
             reader = attached.first
             val initial = attached.second
 
