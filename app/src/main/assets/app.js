@@ -61,7 +61,7 @@ function ic(name, size=16) {
 }
 
 /* ========== 状态 ========== */
-const state = { view:'explorer', rooms:[], settings:null, account:null,
+const state = { consoleTab:'log', view:'explorer', rooms:[], settings:null, account:null,
   currentRoom:null, danmakuRoom:null, followGroups:[], followUsers:[],
   followGroupId:null, files:[], qrImage:null, history:[], stats:null,
   theme:'system', listen:{active:false,playing:false,roomId:0,name:''}, _loginView:'main', _authTarget:null };
@@ -213,7 +213,7 @@ function updateLayout() {
 }
 window.addEventListener('resize', updateLayout);
 
-const VIEW_TITLES = { explorer:'直播监控', danmaku:'弹幕', files:'录制文件', data:'数据统计', history:'录制历史', tools:'修复工具', account:'账号管理', settings:'设置', log:'运行日志', console:'调试控制台' };
+const VIEW_TITLES = { explorer:'直播监控', danmaku:'弹幕', files:'录制文件', data:'数据统计', history:'录制历史', tools:'修复工具', account:'账号管理', settings:'设置', console:'控制台' };
 
 function switchView(view) {
   if (view === state.view) {
@@ -561,40 +561,66 @@ function renderEditor() {
   } else if (v === 'tools') { tabs.innerHTML = '<div class="tab active">修复工具</div>'; loadFiles(); renderToolsPanel();
   } else if (v === 'account') { tabs.innerHTML = '<div class="tab active">账号管理</div>'; renderAccount(); }
   else if (v === 'settings') { tabs.innerHTML = '<div class="tab active">设置</div>'; renderSettings();
-  } else if (v === 'log') { tabs.innerHTML = '<div class="tab active">运行日志</div>' +
-      `<button class="btn btn-sec btn-sm" style="margin-right:8px;align-self:center" onclick="renderLogFiles()">${ic('clock',12)} 历史文件</button>
-       <button class="btn btn-sec btn-sm" style="margin-left:auto;margin-right:8px;align-self:center" onclick="saveLogsToFile()">${ic('save',12)} 保存到文件</button>`;
-    body.innerHTML = `<div class="log-toolbar">
-      <span class="toolbar-text">运行日志（自动落盘保留7天；崩溃日志在设置-调试里）</span></div>
-      <div class="log-panel" id="logPanel"></div>`;
-    loadLogs();
   } else if (v === 'console') {
-    tabs.innerHTML = '<div class="tab active">调试控制台</div>' +
-      `<button class="btn btn-sec btn-sm" style="margin-left:auto;margin-right:8px;align-self:center" onclick="consoleReload()">${ic('refresh',12)} 重载界面</button>`;
-    renderConsole();
+    // 单一入口双子页：日志页保留原有工具按钮，JS 页承载调试控制台。
+    // 子页状态记在 state.consoleTab，避免 5s 静默刷新/重进时丢失。
+    if (state.consoleTab === 'js') { renderConsoleJs(); } else { state.consoleTab = 'log'; renderConsoleLog(); }
+  } else if (v === 'log') {
+    // 兼容旧入口/恢复的 localStorage：重定向到 console 日志子页
+    state.consoleTab = 'log'; switchView('console'); return;
   }
+}
+
+function renderConsoleLog() {
+  tabs.innerHTML = `<div class="tab${state.consoleTab==='log'?' active':''}" onclick="switchConsoleTab('log')">日志</div>
+    <div class="tab${state.consoleTab==='js'?' active':''}" onclick="switchConsoleTab('js')">JS 控制台</div>
+    <button class="btn btn-sec btn-sm" style="margin-left:auto;margin-right:8px;align-self:center" onclick="renderLogFiles()">${ic('clock',12)} 历史文件</button>
+    <button class="btn btn-sec btn-sm" style="align-self:center" onclick="saveLogsToFile()">${ic('save',12)} 保存到文件</button>`;
+  const body = $('#editorBody'); if (!body) return;
+  body.innerHTML = `<div class="log-toolbar">
+      <span class="toolbar-text">运行日志（自动落盘保留 7 天；崩溃日志在设置-调试里）</span></div>
+    <div class="log-panel" id="logPanel"></div>`;
+  loadLogs();
+}
+
+function switchConsoleTab(t) {
+  if (state.consoleTab === t) { renderConsoleCur(); return; }
+  state.consoleTab = t;
+  renderConsoleCur();
+}
+
+/** 按当前子页重渲染（tab 高亮 + 内容），子页内部跳转（历史文件→返回）用它回正 */
+function renderConsoleCur() {
+  if (state.consoleTab === 'js') renderConsoleJs(); else renderConsoleLog();
 }
 
 /* ========== 调试控制台 ==========
  * 排查真机问题的最后一道工具：不必连 DebugServer / adb，
  * 直接在 WebView 里看 state、执行任意 JS、观察实时日志。
  * 注意：执行的是同上下文 JS（不是原生层），可以调用 window 上的一切函数与 AndroidBridge。 */
-function renderConsole() {
+function renderConsoleJs() {
+  tabs.innerHTML = `<div class="tab${state.consoleTab==='log'?' active':''}" onclick="switchConsoleTab('log')">日志</div>
+    <div class="tab${state.consoleTab==='js'?' active':''}" onclick="switchConsoleTab('js')">JS 控制台</div>
+    <button class="btn btn-sec btn-sm" style="margin-left:auto;margin-right:8px;align-self:center" onclick="consoleReload()">${ic('refresh',12)} 重载界面</button>`;
   const body = $('#editorBody'); if (!body) return;
   body.innerHTML = `<div class="console-wrap">
-    <div class="console-tools">
-      <button class="btn btn-sec btn-sm" onclick="consoleQuick('state')">${ic('data',12)} state 快照</button>
-      <button class="btn btn-sec btn-sm" onclick="consoleQuick('rooms')">${ic('tv',12)} 房间摘要</button>
-      <button class="btn btn-sec btn-sm" onclick="consoleQuick('timers')">${ic('clock',12)} 定时器</button>
-      <button class="btn btn-sec btn-sm" onclick="consoleQuick('dom')">${ic('file',12)} DOM 统计</button>
-      <button class="btn btn-sec btn-sm" onclick="consoleQuick('help')">${ic('send',12)} 用法</button>
-      <button class="btn btn-danger-sec btn-sm" style="margin-left:auto" onclick="consoleClear()">${ic('trash',12)} 清空</button>
+    <div class="console-bar">
+      <span class="console-prompt">&gt;_</span>
+      <span class="toolbar-text">同上下文执行：state / 页面函数 / AndroidBridge 均可直接访问</span>
+      <button class="btn btn-danger-sec btn-sm" style="margin-left:auto" onclick="consoleClear()">${ic('trash',12)} 清空输出</button>
+    </div>
+    <div class="console-chips">
+      <button class="chip" onclick="consoleQuick('state')">state</button>
+      <button class="chip" onclick="consoleQuick('rooms')">rooms</button>
+      <button class="chip" onclick="consoleQuick('timers')">timers</button>
+      <button class="chip" onclick="consoleQuick('dom')">dom</button>
+      <button class="chip" onclick="consoleQuick('help')">用法</button>
     </div>
     <div class="console-out" id="consoleOut"></div>
     <div class="console-in">
-      <textarea id="consoleInput" class="console-input" rows="2" spellcheck="false"
-        placeholder="输入 JS 后回车执行，Shift+Enter 换行。例如：state.rooms.length"></textarea>
-      <button class="btn btn-primary" onclick="runConsole()">执行</button>
+      <textarea id="consoleInput" class="console-input" rows="3" spellcheck="false"
+        placeholder="state.rooms.length&#10;state.settings&#10;AndroidBridge.getRooms()"></textarea>
+      <button class="btn btn-primary" onclick="runConsole()">${ic('send',12)} 执行</button>
     </div>
   </div>`;
   const ta = $('#consoleInput');
@@ -602,12 +628,7 @@ function renderConsole() {
     // Enter 执行；Shift/Ctrl+Enter 插入换行（WebView 里 textarea 默认行为要显式处理）
     if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); runConsole(); }
   });
-  consoleEcho('调试控制台已就绪。state 可在下方直接访问。', 'note');
-  // 首次进入把最近日志尾部带过来，省得来回切页
-  try {
-    const list = JSON.parse(AndroidBridge.getLogs(20));
-    if (Array.isArray(list)) list.slice(-12).forEach(l => consoleEcho(`[${l.level}] ${l.msg}`, l.level === 'error' ? 'err' : (l.level === 'warn' ? 'warn' : 'dim')));
-  } catch(e) {}
+  consoleEcho('JS 控制台就绪。Enter 执行，Shift+Enter 换行。', 'note');
 }
 
 function consoleEcho(text, cls) {
@@ -2037,7 +2058,7 @@ function clearCrashLogs() {
 /* ========== 历史日志文件（App 内管理：列出/查看/分享/删除按天日志） ========== */
 function renderLogFiles() {
   const body = $('#editorBody');
-  subHeader('历史日志文件', "renderEditor()");
+  subHeader('历史日志文件', "renderConsoleCur()");
   body.innerHTML = `<div class="log-toolbar">
       <span class="toolbar-text">按天自动落盘的日志文件（保留7天，点击可查看，可分享/删除）</span>
       <button class="btn btn-sec btn-sm" onclick="renderLogFiles()" style="margin-left:auto">${ic('refresh',12)} 刷新</button></div>
@@ -2138,8 +2159,7 @@ function onNativeEvent(evt) {
       updateDmConn(!!evt.connected, evt.msg);
       break;
     case 'log':
-      if (state.view==='log') appendLogDirect(evt.roomId,evt.level,evt.msg);
-      else if (state.view==='console') consoleEcho(`[${evt.level}] ${evt.msg}`, evt.level==='error'?'err':(evt.level==='warn'?'warn':'dim'));
+      if (state.view==='console' && state.consoleTab==='log') appendLogDirect(evt.roomId,evt.level,evt.msg);
       break;
     case 'account_changed': loadAccount(); break;
     case 'qrcode': renderQrcode(evt); break;

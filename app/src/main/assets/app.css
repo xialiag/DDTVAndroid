@@ -495,12 +495,18 @@ input::placeholder{color:var(--fg-dim);opacity:.9}
 .log-line .lr{color:var(--link)}
 [data-theme="light"] .log-line.info{color:#1266a8}
 
-/* --- 调试控制台 --- */
+/* --- 控制台（日志/JS 双 tab） --- */
 .console-wrap{display:flex;flex-direction:column;height:100%;min-height:0}
-.console-tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 14px;border-bottom:1px solid var(--border)}
-.console-out{flex:1;min-height:120px;overflow-y:auto;padding:10px 14px;
+.console-bar{display:flex;align-items:center;gap:8px;padding:8px 14px;border-bottom:1px solid var(--border)}
+.console-prompt{font-family:var(--mono);font-size:var(--fs-sm);font-weight:700;color:var(--accent)}
+.console-chips{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:8px 14px;border-bottom:1px solid var(--border);background:var(--bg-sidebar)}
+.chip{display:inline-flex;align-items:center;height:24px;padding:0 10px;border-radius:12px;
+  border:1px solid var(--border-light);background:var(--bg-input);color:var(--fg-dim);
+  font-family:var(--mono);font-size:var(--fs-xs);cursor:pointer;transition:color var(--dur-fast) var(--ease),border-color var(--dur-fast) var(--ease)}
+.chip:hover{color:var(--fg-bright);border-color:var(--accent)}
+.console-out{flex:1;min-height:140px;overflow-y:auto;padding:10px 14px;
   font-family:var(--mono);font-size:var(--fs-xs);line-height:1.75;
-  background:var(--bg-elev);border-bottom:1px solid var(--border)}
+  background:var(--bg-elev)}
 .console-out::-webkit-scrollbar{width:6px;height:6px}
 .console-line{white-space:pre-wrap;word-break:break-all;color:var(--fg)}
 .console-line.dim{color:var(--fg-dim)}
@@ -509,11 +515,11 @@ input::placeholder{color:var(--fg-dim);opacity:.9}
 .console-line.warn{color:var(--warn)}
 .console-line.err{color:var(--error)}
 .console-line.note{color:#7bc2e8}
-.console-in{display:flex;gap:8px;align-items:stretch;padding:10px 14px 14px;background:var(--bg)}
-.console-input{flex:1;min-height:52px;max-height:180px;resize:vertical;
-  font-family:var(--mono);font-size:var(--fs-xs);line-height:1.6;
+.console-in{display:flex;gap:10px;align-items:stretch;padding:12px 14px 14px;background:var(--bg);border-top:1px solid var(--border)}
+.console-input{flex:1;min-height:64px;max-height:200px;resize:vertical;
+  font-family:var(--mono);font-size:var(--fs-sm);line-height:1.6;
   color:var(--fg-bright);background:var(--bg-input);border:1px solid var(--border-light);
-  border-radius:var(--r-md);padding:8px 10px;outline:none}
+  border-radius:var(--r-md);padding:8px 12px;outline:none}
 .console-input:focus{border-color:var(--accent)}
 .console-in .btn{align-self:flex-end}
 
