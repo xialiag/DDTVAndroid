@@ -405,6 +405,9 @@ class MainActivity : AppCompatActivity() {
         // AccountManager 的 listener 同样捕获了 this（含 WebView）：单槽 var 不清会让
         // 旧 Activity 永不回收，且旧实例仍会向已销毁的 WebView 推登录/二维码事件
         try { if (com.ddtv.app.core.AccountManager.listener === uiAccountListener) com.ddtv.app.core.AccountManager.listener = null } catch (_: Exception) {}
+        // SAF 选择结果回调是静态单槽且捕获本实例的 bridge（→WebView）：
+        // 不清的话旧实例永不回收，且选择器结果回来会把路径推给已销毁的 WebView
+        try { if (filePickCallback != null) filePickCallback = null } catch (_: Exception) {}
         // 释放桥的全局监听器（单槽 var 捕获 WebView），再销毁 WebView：
         // 否则残留 lambda 会持续向已销毁的 WebView 推事件（异常 + 整条 WebView 泄漏）
         try { bridge.release() } catch (_: Exception) {}
