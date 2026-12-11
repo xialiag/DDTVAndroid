@@ -162,7 +162,7 @@ object LiveRecorder {
 
     fun hasOpenSegment(roomId: Long): Boolean = openSegments.contains(roomId)
 
-    /** 该房间当前是否以 FLV 形态录制（边录边听复用录制流的前提：relay 只支持 FLV 字节流） */
+    /** 该房间当前是否以 FLV 形态录制（听直播复用录制流的前提：中继只支持 FLV 字节流） */
     fun isFlvRecording(roomId: Long): Boolean =
         synchronized(running) { running[roomId]?.card?.recMode == "flv" }
 
@@ -247,7 +247,7 @@ object LiveRecorder {
         synchronized(running) {
             running.remove(roomId)?.cancel?.set(true)
         }
-        // 边录边播：结束中继（播放端会读到 EOF 并提示直播结束）
+        // 结束该房间的录制流中继（若有听直播在复用，会读到 EOF 并提示直播结束）
         LiveStreamRelay.end(roomId)
     }
 
@@ -261,7 +261,7 @@ object LiveRecorder {
             running.clear()
             list
         }
-        // 边录边播：所有房间中继一并结束
+        // 所有房间的录制流中继一并结束
         tasks.forEach { LiveStreamRelay.end(it.card.roomId) }
         // 有产物的会话要落历史：清空 running 后录制线程的收尾会因 isRecording=false 而可能
         // 不再触发通知，这里补一次（幂等：notifyLiveEnded 内部按已记录去重）
@@ -804,7 +804,7 @@ object LiveRecorder {
         // 标记"该房间有打开的分段文件"：此期间禁止迁移录制目录，
         // 否则 rename 后句柄继续写旧 inode，收尾时路径已不存在 → 整段丢失
         markSegmentOpen(card.roomId)
-        // 边录边播：登记本房间的实时中继（有播放端接入后才开始缓冲）
+        // 登记本房间的录制流中继（有听直播接入后才恢复缓冲）
         LiveStreamRelay.begin(card.roomId)
         saveCoverIfNeeded(card, file)
         Logger.i("Recorder", "[${card.name}] [FLV] 开始录制: $file")
@@ -877,7 +877,7 @@ object LiveRecorder {
                                 break
                             }
                             fos.write(buf, 0, read)
-                            // 边录边播：同批字节投递给本地播放端（无播放端时内部早退，开销仅一次 map 查找）
+                            // 同批字节投递给录制流中继（无收听者时内部早退，开销仅一次 map 查找）
                             LiveStreamRelay.feed(roomId, buf, 0, read)
                             bytesForThisSegment += read
                             // 成功收到数据说明本次连接健康：重置连续失败计数。

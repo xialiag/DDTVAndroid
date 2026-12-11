@@ -5,7 +5,7 @@ import java.net.ServerSocket
 import java.net.Socket
 
 /**
- * 边录边播的本地 HTTP 端点：`http://127.0.0.1:<port>/live?roomId=<id>`
+ * 录制流中继的本地 HTTP 端点：`http://127.0.0.1:<port>/live?roomId=<id>`
  *
  * 只监听回环，不对局域网暴露（这是播放器内部通道，不是调试接口）。
  * 响应为 `video/x-flv` 的**持久 chunked 流**：持续从 [LiveStreamRelay] 拉新数据写出。
@@ -53,7 +53,7 @@ object LiveStreamServer {
                 if (running && activeConns.get() == 0) {
                     idleSince = if (idleSince == 0L) System.currentTimeMillis() else idleSince
                     if (System.currentTimeMillis() - idleSince >= IDLE_CLOSE_MS) {
-                        Logger.i("LivePlay", "本地端点空闲超时，关闭端口")
+                        Logger.i("Relay", "中继端点空闲超时，关闭端口")
                         stop()
                         break
                     }
@@ -62,7 +62,7 @@ object LiveStreamServer {
                 }
             }
         }, "LiveStreamIdle").apply { isDaemon = true; start() }
-        Logger.i("LivePlay", "边录边播本地端点已启动: http://127.0.0.1:$port/live")
+        Logger.i("Relay", "中继端点已启动: http://127.0.0.1:$port/live")
         port
     }
 
@@ -112,7 +112,7 @@ object LiveStreamServer {
                 val data = LiveStreamRelay.poll(reader)
                 if (data == null) {
                     // 读者落后于缓冲窗口：主动断开，让播放器重连并从新关键帧起播
-                    Logger.w("LivePlay", "缓冲区已淘汰该读者的数据，断开以便重连")
+                    Logger.w("Relay", "缓冲区已淘汰该读者的数据，断开以便重连")
                     break
                 }
                 if (data.isNotEmpty()) {
@@ -122,7 +122,7 @@ object LiveStreamServer {
                     // 录制已结束且无新数据 → 立即收尾（主动发 0-length chunk，
                     // 避免播放器干等 readTimeout 十几秒才报错重连）
                     if (LiveStreamRelay.isEnded(roomId) || !LiveRecorder.isRecordingRoom(roomId)) {
-                        Logger.i("LivePlay", "录制已结束，关闭该监听连接 room=$roomId")
+                        Logger.i("Relay", "录制已结束，关闭监听连接 room=$roomId")
                         break
                     }
                     Thread.sleep(POLL_MS)

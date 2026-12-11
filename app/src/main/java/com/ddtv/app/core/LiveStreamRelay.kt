@@ -4,7 +4,10 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 边录边播：把录制线程写入磁盘的同一条 FLV 流，实时中继给本地播放器。
+ * 录制流中继：把录制线程写入磁盘的同一条 FLV 字节流，实时分发给本地监听播放器。
+ *
+ * 定位：「录制」与「听直播」是两个独立功能，本类只是在两者**同时启用**时
+ * 让听直播复用录制那一路流，省去重复向 B 站取流（省带宽、避风控、时间轴同步）。
  *
  * 设计要点：
  * 1. **录制侧绝不阻塞**：录制读流线程每读到一块就 [feed]，内部只做「拷贝 + 入队」；
@@ -86,7 +89,7 @@ object LiveStreamRelay {
         if (len <= 0) return
         val s = rooms[roomId] ?: return
         // 注意：不能因为 "暂时没有读者" 就不缓冲。
-        // 边录边听是"先点收听、播放器再连"的时序，若只在有读者时缓冲，
+        // 听直播是"先点收听、播放器再连"的时序，若只在有读者时缓冲，
         // 播放端 attach 时缓冲区是空的 → 只能从下一块开始，首包要等关键帧（数秒无反应）。
         // 这里始终保留最近 MAX_BUFFER_BYTES，房间级上限由淘汰保证；停止录制时 end() 释放。
         val copy = ByteArray(len)
@@ -327,7 +330,7 @@ object LiveStreamRelay {
                 // 读者落后太多：要读的数据已被淘汰。直接跳过会在 FLV tag 链中留下空洞，
                 // 解码器报 "Invalid NAL unit size"/"Packet mismatch" → 画面卡死。
                 // 返回 null 让调用方断开并重新 attach（从新关键帧重新起播）。
-                Logger.w("LivePlay", "读者落后缓冲窗口（${s.startAbs - r.offset} 字节），触发重连")
+                Logger.w("Relay", "读者落后缓冲窗口（${s.startAbs - r.offset} 字节），触发重连")
                 return null
             }
             if (r.offset >= s.endAbs) return ByteArray(0)

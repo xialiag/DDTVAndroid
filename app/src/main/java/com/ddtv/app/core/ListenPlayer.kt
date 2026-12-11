@@ -70,8 +70,9 @@ object ListenPlayer {
         currentRoomId = roomId
         playing = false
         notify(roomId, false, "连接中…")
-        // 边录边听：该房间正在录制时，直接复用录制流（本地中继），
+        // 该房间正在录制时，听直播复用录制那一路流（本地中继）：
         // 不再向 B 站单独取流 —— 省一次风控请求、省带宽，且与录制内容完全同步。
+        // 注意这是两个独立功能的叠加，未录制时走下方原有独立取流路径。
         // 注意：relay 只在"已有读者"时才缓冲（省内存），因此这里不能判 hasData，
         // 只需确认正在录制且当前是 FLV 形态（relay 只支持 FLV 字节流）。
         if (LiveRecorder.isRecordingRoom(roomId) && LiveRecorder.isFlvRecording(roomId)) {
