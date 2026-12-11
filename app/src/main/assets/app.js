@@ -2649,7 +2649,13 @@ function init() {
   try{state.settings=JSON.parse(AndroidBridge.getSettings());}catch(e){}
   state.version = state.settings ? (state.settings.version || '') : '';
   // reload(前端卡死自愈)后恢复上次视图与弹幕房间
-  try { const v = localStorage.getItem('ddtv_view'); if (v) state.view = v; } catch(e){}
+  // 视图恢复带白名单：旧版本存的 'log'（已并入 console）或未来删掉的视图
+  // 若直接恢复，renderEditor 落到 else 空分支 → 整页空白
+  try {
+    const VIEWS = ['explorer','danmaku','files','data','history','tools','account','settings','console'];
+    const v = localStorage.getItem('ddtv_view');
+    if (v && VIEWS.includes(v)) state.view = v;
+  } catch(e){}
   try { const r = localStorage.getItem('ddtv_dmroom'); if (r) state.danmakuRoom = Number(r) || null; } catch(e){}
   state.lastEventTs = Date.now();
   try{state.account=JSON.parse(AndroidBridge.getAccount());}catch(e){}
