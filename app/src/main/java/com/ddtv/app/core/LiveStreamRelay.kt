@@ -23,6 +23,9 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object LiveStreamRelay {
 
+    /** 单个 FLV tag 的合理上限：超过视为数据错位，跳过当前字节重新同步 */
+    private const val MAX_TAG_SIZE = 4 * 1024 * 1024
+
     /**
      * 单房间缓冲上限（约 40 秒 @1.2Mbps）。
      * 太小：监听刚点下、播放器还没连上就丢掉首包 → 要等下一个关键帧；
@@ -101,9 +104,11 @@ object LiveStreamRelay {
             // 新对象永远收不到数据 → 录着录着听直播就坏（且无 FLV 头）。
             val s = rooms[roomId] ?: return
             if (s.ended) return
-            // 无收听者且缓冲已满：这批数据入队后会被立刻淘汰，省掉一次 80KB 分配+拷贝
-            // （录像热路径，与 fos.write 同线程；多房间并发时叠加明显）
-            if (s.activeReaders.isEmpty() && s.endAbs - s.startAbs >= MAX_BUFFER_BYTES) return
+            // 注意：这里必须继续拷贝，即使暂时没有收听者。
+            // 淘汰逻辑会把缓冲压在 MAX_BUFFER_BYTES 以下，所以"缓冲已满"几乎永不成立；
+            // 而跳过拷贝会让窗口停在旧数据上，用户"先点收听后播放器连上"时
+            // 拿到的是几秒前的字节，起播延迟反而更大。
+            // （相比旧实现已经有收益：这段代码在锁内、且房间不存在时直接 return，不分配。）
             val copy = ByteArray(len)
             System.arraycopy(buf, off, copy, 0, len)
             if (s.flvHeader == null && len >= 13 &&
@@ -180,6 +185,10 @@ object LiveStreamRelay {
             val size = ((data[pos + 1].toInt() and 0xFF) shl 16) or
                     ((data[pos + 2].toInt() and 0xFF) shl 8) or
                     (data[pos + 3].toInt() and 0xFF)
+            // 防御损坏数据：规范里 tag 的 dataSize 上限 0xFFFFFF(16MB)，但真实流单 tag
+            // 极少超过 1MB。异常 size 会让 pending 永远等不到齐、无限吞数据，
+            // 所以超过阈值就当成错位，跳一个字节重新同步。
+            if (size > MAX_TAG_SIZE) { pos++; continue }
             val tagEnd = pos + 11 + size + 4
             if (tagEnd > data.size) break   // 数据未到齐，留到下一轮
             if (type == 8 && size >= 2) {
@@ -212,13 +221,14 @@ object LiveStreamRelay {
             }
             pos = tagEnd
         }
-        // 保存未解析完的尾部
-        if (pos < data.size) {
+        // 保存未解析完的尾部（带上限：单 tag 不会超过 MAX_TAG_SIZE，
+        // 残留超过即说明流已错位，丢掉重新同步 —— 否则每轮都 pending+fresh 全量拷贝）
+        if (pos < data.size && data.size - pos <= MAX_TAG_SIZE) {
             s.pending = data.copyOfRange(pos, data.size)
             s.pendingAbs = baseAbs + pos
         } else {
             s.pending = ByteArray(0)
-            s.pendingAbs = baseAbs + pos
+            s.pendingAbs = baseAbs + data.size
         }
     }
 

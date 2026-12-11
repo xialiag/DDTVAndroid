@@ -184,14 +184,22 @@ object RoomManager {
         if (info == null) {
             val roomIdByUid = BiliLiveApi.getRoomIdByUid(num) ?: return -1
             val info2 = BiliLiveApi.roomInit(roomIdByUid) ?: return -1
-            return synchronized(lock) { addCardFromRoomInit(info2, num) }
+            val (code, card) = synchronized(lock) { addCardLocked(info2, num) }
+            card?.let { finalizeAddedCard(it) }
+            return code
         }
-        return synchronized(lock) { addCardFromRoomInit(info, num) }
+        val (code, card) = synchronized(lock) { addCardLocked(info, num) }
+        card?.let { finalizeAddedCard(it) }
+        return code
     }
-    private fun addCardFromRoomInit(info: JSONObject, inputNum: Long): Int {
+    /**
+     * 建卡（**调用方必须持有 lock**，且这里的实现禁止任何网络请求）。
+     * @return (code, 新卡片)；code: 1=成功 0=已存在 -1=数据无效
+     */
+    private fun addCardLocked(info: JSONObject, inputNum: Long): Pair<Int, RoomCard?> {
         val realRoomId = Json.objLong(info, "room_id", inputNum)
-        if (realRoomId == 0L) return -1
-        if (rooms.containsKey(realRoomId)) return 0
+        if (realRoomId == 0L) return -1 to null
+        if (rooms.containsKey(realRoomId)) return 0 to null
         val card = RoomCard(
             roomId = realRoomId,
             shortId = Json.objLong(info, "short_id", 0),
@@ -204,32 +212,40 @@ object RoomManager {
         )
         rooms[realRoomId] = card
         saveRooms()
-        notifyRoomsChanged()
-        // 同步补全主播名/标题（room_init 不含名字；不取的话录制目录会先用“房间 X”占位）
+        return 1 to card
+    }
+
+    /**
+     * 补全详情并启动弹幕/录制（**必须在锁外调用**）。
+     * 原实现把 getRoomDetail（网络，最长 30s）放在 lock 内，弱网时会阻塞
+     * removeRoom/updateRoom/轮询等所有房间操作；且锁内同步分发监听器在多线程下有死锁面。
+     */
+    private fun finalizeAddedCard(card: RoomCard) {
+        // 补全主播名/标题（room_init 不含名字；不取的话录制目录会先用"房间 X"占位）
         // 失败也不阻塞添加：名字会在轮询/手动刷新时补上，占位目录随后自动迁移
         try {
-            val detail = BiliLiveApi.getRoomDetail(realRoomId)
+            val detail = BiliLiveApi.getRoomDetail(card.roomId)
             if (detail != null) {
                 // 名字绝不允许空（空名会导致录制目录变 Room<id>）：detail 拿不到就用占位，轮询补全后自动迁移
-                card.name = detail.uploader.ifEmpty { "房间 $realRoomId" }
+                card.name = detail.uploader.ifEmpty { "房间 ${card.roomId}" }
                 card.title = detail.title
                 card.cover = detail.cover
                 card.areaName = detail.area
                 card.areaId = detail.areaId
                 card.popularity = detail.online
+                saveRooms()
+                notifyRoomsChanged()
             }
         } catch (_: Exception) {}
-        // 添加时已在直播 → 立即启动弹幕/录制，不等下一轮轮询（最长 pollInterval 秒）
         // 添加时已真实开播(status=1) → 立即启动弹幕/录制，不等下一轮轮询；
         // 轮播(2)不录制不连弹幕，等真实开播
-        // 并把 liveStatusPrev 置为已开播，避免首轮轮询重复触发“开播了”事件
+        // 并把 liveStatusPrev 置为已开播，避免首轮轮询重复触发"开播了"事件
         if (card.liveStatus == 1) {
             card.liveStatusPrev = true
             ensureDanmaku(card)
             if (card.autoRecord) ensureRecording(card)
             if (heartbeatAllowed()) WatchHeartbeat.register(card.roomId, card.uid)
         }
-        return 1
     }
 
     /**
@@ -237,9 +253,11 @@ object RoomManager {
      */
     fun addRoomFromSearch(u: SearchLiveUser): Int {
         if (u.roomId <= 0) return -1
-        synchronized(lock) {
+        // 锁内只建卡 + 落盘；通知与启停动作（会同步回调监听器/起线程）放到锁外，
+        // 避免"持 lock 分发事件"与订阅者回问 RoomManager 构成死锁面。
+        val card = synchronized(lock) {
             if (rooms.containsKey(u.roomId)) return 0
-            val card = RoomCard(
+            val c = RoomCard(
                 roomId = u.roomId,
                 shortId = u.shortId,
                 uid = u.uid,
@@ -252,18 +270,19 @@ object RoomManager {
                 quality = settings.defaultQuality,
                 danmakuOpen = settings.danmakuDefault,
             )
-            rooms[u.roomId] = card
+            rooms[u.roomId] = c
             saveRooms()
-            notifyRoomsChanged()
-            // 添加时已真实开播(status=1) → 立即启动弹幕/录制，不等下一轮轮询；轮播(2)不录制
-            if (card.liveStatus == 1) {
-                card.liveStatusPrev = true
-                ensureDanmaku(card)
-                if (card.autoRecord) ensureRecording(card)
-                if (heartbeatAllowed()) WatchHeartbeat.register(card.roomId, card.uid)
-            }
-            return 1
+            c
         }
+        notifyRoomsChanged()
+        // 添加时已真实开播(status=1) → 立即启动弹幕/录制，不等下一轮轮询；轮播(2)不录制
+        if (card.liveStatus == 1) {
+            card.liveStatusPrev = true
+            ensureDanmaku(card)
+            if (card.autoRecord) ensureRecording(card)
+            if (heartbeatAllowed()) WatchHeartbeat.register(card.roomId, card.uid)
+        }
+        return 1
     }
 
     /** 批量添加（关注导入用） */
@@ -283,19 +302,21 @@ object RoomManager {
         }
         pool.shutdown()
         try { pool.awaitTermination(30, java.util.concurrent.TimeUnit.SECONDS) } catch (_: InterruptedException) {}
-        // 串行落地卡片（保持 uid 去重）
-        var added = 0
+        // 串行落地卡片（保持 uid 去重）：锁内只建卡，网络补全在锁外
+        val newCards = ArrayList<RoomCard>()
         resolved.forEach { (uid, roomId, info) ->
             synchronized(lock) {
                 if (rooms.values.any { it.uid == uid }) return@forEach
-                if (addCardFromRoomInit(info, roomId) == 1) added++
+                val (code, card) = addCardLocked(info, roomId)
+                if (code == 1 && card != null) newCards.add(card)
             }
         }
-        if (added > 0) {
+        newCards.forEach { finalizeAddedCard(it) }
+        if (newCards.isNotEmpty()) {
             saveRooms()
             notifyRoomsChanged()
         }
-        return added
+        return newCards.size
     }
 
     /**
@@ -320,18 +341,20 @@ object RoomManager {
         }
         pool.shutdown()
         try { pool.awaitTermination(30, java.util.concurrent.TimeUnit.SECONDS) } catch (_: InterruptedException) {}
-        var added = 0
+        val newCards = ArrayList<RoomCard>()
         resolved.forEach { (uid, rid, info) ->
             synchronized(lock) {
                 if (rooms.values.any { it.uid == uid }) return@forEach
-                if (addCardFromRoomInit(info, rid) == 1) added++
+                val (code, card) = addCardLocked(info, rid)
+                if (code == 1 && card != null) newCards.add(card)
             }
         }
-        if (added > 0) {
+        newCards.forEach { finalizeAddedCard(it) }
+        if (newCards.isNotEmpty()) {
             saveRooms()
             notifyRoomsChanged()
         }
-        return added
+        return newCards.size
     }
 
     /** 批量刷新房间详细信息（标题/主播名/封面等），并更新直播状态（单个房间手动刷新用） */
