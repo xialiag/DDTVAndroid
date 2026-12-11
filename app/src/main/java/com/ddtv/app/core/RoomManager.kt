@@ -427,6 +427,12 @@ object RoomManager {
         card.name = Json.obj(data, "uname", "").ifEmpty { card.name }
         card.face = Json.obj(data, "face", card.face)
         card.cover = Json.obj(data, "cover_from_user", card.cover).ifEmpty { Json.obj(data, "keyframe", card.cover) }
+        if (audioOnlyDefaulted) {
+            // 让用户知道这次静默切换：纯音频会少录整段视频（电台分区通常无视频流，
+            // 但分区内确有个别有视频），不提示的话用户只会觉得"录出来的文件没画面"。
+            notifyLog(card.roomId, "info", "检测到语音分区(${card.areaName})，已默认开启「仅录音频」（可在房间设置关闭）")
+            Logger.i("Room", "[${card.name}] 语音分区自动开启仅录音频")
+        }
         if (card.name != nameBefore || audioOnlyDefaulted) saveRooms()  // 轮询补上的主播名/默认值必须持久化，否则重启又回占位目录
         migratePlaceholderFolder(card)
     }
@@ -619,12 +625,10 @@ object RoomManager {
             // 开播（日志经 notifyLog 打一条;不再单独 Logger.i 避免前端/DebugServer 双打）
             card.manualStop = false  // 新一轮直播：清除手动停止标记，恢复自动录制
             notifyLog(card.roomId, "info", "检测到开播: ${card.title}")
-            // 首轮：已开播且自动录制 → 强制触发（原版 IsFirst 兜底）
-            if (isFirstRound && !card.autoRecord) {
-                notifyLiveStart(card.roomId)
-            } else if (!isFirstRound) {
-                notifyLiveStart(card.roomId)
-            }
+            // 首轮（App 刚启动/重启）不推"开播"系统通知：
+            // liveStatusPrev 不持久化，重启后所有正在直播的房间都会被判定成"刚刚开播"，
+            // 用户会收到一串莫名其妙的开播提醒。仅静默建立状态与录制/弹幕。
+            if (!isFirstRound) notifyLiveStart(card.roomId)
             card.liveStatusPrev = true
             if (card.autoRecord) ensureRecording(card)
             ensureDanmaku(card)

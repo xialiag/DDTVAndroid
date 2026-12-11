@@ -28,6 +28,8 @@ object BiliLiveApi {
     private val wbiLock = Any()
     /** 批量状态查询被风控的日志冷却（避免每轮轮询刷屏） */
     @Volatile private var lastStatusRiskLog = 0L
+    /** 批量接口被风控后的冷却截止时间：期间直接跳过，改走 room_init 兜底，不再白发请求 */
+    @Volatile private var statusBatchCooldownUntil = 0L
 
     /** 作废 WBI 密钥缓存：B 站会轮换 img_key/sub_key，指纹被风控时旧 key 会持续返回 -352。 */
     fun invalidateWbiKey() {
@@ -139,6 +141,9 @@ object BiliLiveApi {
         val result = mutableMapOf<Long, JSONObject>()
         if (uidList.isEmpty()) return result
         try {
+            // 已知批量接口在风控冷却期内：直接返回空，让上层走 room_init 单房间兜底，
+            // 避免每个轮询周期都向已被拦截的接口白发一次请求（每次都吃一个 412 的 RTT）
+            if (System.currentTimeMillis() < statusBatchCooldownUntil) return result
             val uids = uidList.filter { it != 0L }
             // 分批，每批 50
             uids.chunked(50).forEach { batch ->
@@ -150,9 +155,12 @@ object BiliLiveApi {
                 // 风控时 B 站返回 HTML(412 页面) 而不是 JSON。此时直接返回空结果，
                 // 由上层的 room_init 单房间兜底继续工作；日志节流，避免每 15 秒刷屏。
                 if (body.isBlank() || body.trimStart().startsWith("<")) {
-                    if (System.currentTimeMillis() - lastStatusRiskLog > 5 * 60_000L) {
-                        lastStatusRiskLog = System.currentTimeMillis()
-                        Logger.w("Api", "批量状态查询被风控(返回 HTML)，已降级为单房间 room_init")
+                    val now = System.currentTimeMillis()
+                    // 冷却 5 分钟：期间不再尝试批量接口，全部走 room_init 兜底
+                    statusBatchCooldownUntil = now + 5 * 60_000L
+                    if (now - lastStatusRiskLog > 5 * 60_000L) {
+                        lastStatusRiskLog = now
+                        Logger.w("Api", "批量状态查询被风控(返回 HTML)，降级 room_init 兜底 5 分钟")
                     }
                     return@forEach
                 }

@@ -691,7 +691,7 @@ function renderRoomDetail(rid, container) {
       ${rec?`<button class="btn btn-danger" onclick="stopRec(${r.roomId})">${ic('stop',14)} 停止录制</button>`
         :`<button class="btn btn-primary" onclick="startRec(${r.roomId})">${ic('record',14)} 立即录制</button>`}
       <button class="btn btn-sec" onclick="openLive(${r.roomId})">${ic('eye',14)} 观看直播</button>
-      <button class="btn btn-sec" onclick="toggleListen(${r.roomId})">${ic('music',14)} ${isListening(r.roomId)?'停止收听':'听直播'}</button>
+      <button class="btn btn-sec" data-act="listen" onclick="toggleListen(${r.roomId})">${ic('music',14)} ${isListening(r.roomId)?'停止收听':'听直播'}</button>
       <button class="btn btn-sec" onclick="refreshRoom(${r.roomId})">${ic('refresh',14)} 刷新</button>
       <button class="btn btn-danger-sec" onclick="removeRoom(${r.roomId})">${ic('trash',14)} 移除</button></div>
     <h2>录制状态</h2>
@@ -2165,6 +2165,18 @@ function updateRoomDetail(rid) {
     values[1].textContent = fmtSpeed(r.recSpeed)||'-';
     values[2].textContent = r.recState==='recording'&&r.recStartTime>0 ? fmtDur(Date.now()-r.recStartTime) : '-';
     values[3].textContent = r.danmakuCount||0;
+  }
+  // 听直播按钮：文案依赖 state.listen（由 listen_status 事件驱动），
+  // 增量更新必须同步——否则听直播失败/在别处停止后，详情页仍显示"停止收听"，
+  // 用户点它会走到 stopListen（无效操作），而不是重新开始收听。
+  const listenBtn = container.querySelector('button[data-act="listen"]');
+  if (listenBtn) {
+    const listening = isListening(r.roomId);
+    const wantText = listening ? '停止收听' : '听直播';
+    if (!listenBtn.textContent.includes(wantText)) {
+      listenBtn.innerHTML = `${ic('music',14)} ${wantText}`;
+      listenBtn.onclick = () => toggleListen(r.roomId);
+    }
   }
   // 录制按钮行（只替换第一个按钮：停止 ⇄ 立即录制，其余按钮保留）
   const btnRow = container.querySelector('.btn-row.tight');
