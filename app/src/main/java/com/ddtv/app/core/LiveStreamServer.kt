@@ -29,7 +29,7 @@ object LiveStreamServer {
      * 首包等待：录制刚开始、还没写满一个关键帧时，播放端会先等到有数据再吐。
      * 超过该时间仍无数据则返回 503，让播放器快速失败重试而不是永远挂着。
      */
-    private const val FIRST_DATA_TIMEOUT_MS = 8000L
+    private const val FIRST_DATA_TIMEOUT_MS = 15000L
 
     fun ensureStarted(): Int = synchronized(this) {
         if (running && port > 0) return port

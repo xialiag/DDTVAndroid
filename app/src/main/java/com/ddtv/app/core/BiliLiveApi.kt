@@ -26,6 +26,8 @@ object BiliLiveApi {
     @Volatile private var mixinKey = ""
 
     private val wbiLock = Any()
+    /** 批量状态查询被风控的日志冷却（避免每轮轮询刷屏） */
+    @Volatile private var lastStatusRiskLog = 0L
 
     /** 作废 WBI 密钥缓存：B 站会轮换 img_key/sub_key，指纹被风控时旧 key 会持续返回 -352。 */
     fun invalidateWbiKey() {
@@ -145,6 +147,15 @@ object BiliLiveApi {
                     "{\"uids\":[${batch.joinToString(",")}]}",
                     referer = LIVE_WEB_DOMAIN
                 )
+                // 风控时 B 站返回 HTML(412 页面) 而不是 JSON。此时直接返回空结果，
+                // 由上层的 room_init 单房间兜底继续工作；日志节流，避免每 15 秒刷屏。
+                if (body.isBlank() || body.trimStart().startsWith("<")) {
+                    if (System.currentTimeMillis() - lastStatusRiskLog > 5 * 60_000L) {
+                        lastStatusRiskLog = System.currentTimeMillis()
+                        Logger.w("Api", "批量状态查询被风控(返回 HTML)，已降级为单房间 room_init")
+                    }
+                    return@forEach
+                }
                 val obj = JSONObject(body)
                 if (obj.optInt("code") == 0) {
                     val data = obj.optJSONObject("data") ?: return@forEach

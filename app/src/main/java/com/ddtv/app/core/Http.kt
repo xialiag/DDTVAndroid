@@ -93,7 +93,7 @@ object Http {
                 doOutput = true
             }
             conn.outputStream.use { it.write(body) }
-            return decodeStream(conn, conn.inputStream)
+            return decodeStream(conn, openStream(conn))
         } catch (e: Exception) {
             Logger.e("Http", "POST请求失败 $url: ${e.javaClass.simpleName}: ${e.message}")
             throw e
@@ -131,13 +131,25 @@ object Http {
                 }
             }
             if (body != null) conn.outputStream.use { it.write(body) }
-            return decodeStream(conn, conn.inputStream)
+            return decodeStream(conn, openStream(conn))
         } catch (e: Exception) {
             Logger.e("Http", "请求失败 $url: ${e.javaClass.simpleName}: ${e.message}")
             throw e
         } finally {
             conn?.disconnect()
         }
+    }
+
+    /**
+     * 按状态码选择响应流。
+     * 关键：HttpURLConnection 在 4xx/5xx 时访问 inputStream 会抛 FileNotFoundException，
+     * 必须改走 errorStream —— 否则业务错误（如 412 风控/404）会被当成网络异常，
+     * 且日志里只剩 FileNotFoundException，看不到真正原因。
+     */
+    private fun openStream(conn: HttpURLConnection): InputStream {
+        val code = conn.responseCode
+        return if (code in 200..399) conn.inputStream
+               else conn.errorStream ?: java.io.ByteArrayInputStream(ByteArray(0))
     }
 
     private fun decodeStream(conn: HttpURLConnection, raw: InputStream): ByteArray {

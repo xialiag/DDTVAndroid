@@ -52,6 +52,9 @@ object LiveStreamRelay {
         /** 解析用的尾部残留（跨块的不完整 tag） */
         var pending = ByteArray(0)
         var pendingAbs = 0L
+
+        /** 窗口内已解析到的音频 tag 起点（升序），用于"只要声音"时的安全起播点 */
+        val audioTagStarts = ArrayDeque<Long>()
     }
 
     private val rooms = ConcurrentHashMap<Long, RoomStream>()
@@ -167,6 +170,13 @@ object LiveStreamRelay {
                 if (soundFormat == 10 && aacPacketType == 0) {
                     s.aacSeqTag = data.copyOfRange(pos, tagEnd)
                 }
+                // 记录音频 tag 起点：只要声音时从这里起播最安全（视频轨本就被禁用，
+                // 无需等视频关键帧；游戏直播关键帧间隔可能很长，等不到会 503）
+                s.audioTagStarts.addLast(baseAbs + pos)
+                while (s.audioTagStarts.isNotEmpty() && s.audioTagStarts.first() < s.startAbs) {
+                    s.audioTagStarts.removeFirst()
+                }
+                while (s.audioTagStarts.size > 512) s.audioTagStarts.removeFirst()
             }
             if (type == 9 && size >= 2) {
                 // 视频 tag 首字节高 4 位 = 帧类型，1 = 关键帧
@@ -222,11 +232,24 @@ object LiveStreamRelay {
         val s = rooms[roomId] ?: return null
         synchronized(lock) {
 
-            // 起点必须在当前窗口内：关键帧若被淘汰则从头起播（此时 lastKeyframeAbs 已归位为 -1，
-            // 但保险起见再夹紧一次，避免 attach 到已不存在的偏移 → 空切片 + 解码器噪声）
-            val fromAbs = if (s.lastKeyframeAbs >= 0) {
-                s.lastKeyframeAbs.coerceAtLeast(s.startAbs)
-            } else s.startAbs
+            // 必须从**关键帧 tag 的起始字节**起播。
+            // 绝不能退回 s.startAbs：那是淘汰算法的字节边界，可能落在某个 tag 中间，
+            // 从这里切片会让播放器把 tag 头当数据解析（实测出现 type=6、size=500万的乱流，
+            // 表现为"播放器就绪但没声音"）。
+            // 没有可用关键帧时返回 null，由调用方继续等待下一个关键帧（通常 2~5 秒）。
+            // 起播点优先级：
+            //  1) 窗口内最早的音频 tag —— 只播声音时最安全，且不必等视频关键帧
+            //     （游戏直播 IDR 间隔可能 5~10 秒，死等关键帧会 503 超时）
+            //  2) 视频关键帧（有则更好，画面也能解）
+            //  3) 都没有则返回 null，让调用方继续等
+            val audioStart = s.audioTagStarts.firstOrNull { it in s.startAbs until s.endAbs }
+            val kf = s.lastKeyframeAbs
+            val kfOk = kf >= s.startAbs && kf < s.endAbs
+            val fromAbs = when {
+                audioStart != null && (!kfOk || audioStart <= kf) -> audioStart
+                kfOk -> kf
+                else -> return null
+            }
             val body = slice(s, fromAbs)
             val out = ByteArrayOutputStream(body.size + 13 + 64)
             s.flvHeader?.let { out.write(it) }
