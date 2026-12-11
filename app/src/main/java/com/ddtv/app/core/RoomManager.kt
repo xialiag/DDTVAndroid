@@ -83,7 +83,12 @@ object RoomManager {
     /** 应用私有录制目录 */
     @Volatile var outputDir: java.io.File = java.io.File("")
 
+    private val inited = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** 幂等初始化：LiveService/BootReceiver 冷启动路径（无 Activity）也会调，
+     * 与 MainActivity 的重复调用靠 CAS 去重，先到者生效 */
     fun init(context: Context) {
+        if (!inited.compareAndSet(false, true)) return
         prefs = context.getSharedPreferences("ddtv_settings", Context.MODE_PRIVATE)
         appContext = context.applicationContext
         // 优先恢复用户选择的录制目录，无效则回退应用私有目录。
@@ -547,9 +552,14 @@ object RoomManager {
 
     // ============ 轮询检测（移植 DetectRoom.RoomLoopDetection） ============
 
+    private val pollLock = Any()
+
     fun startPolling() {
-        if (running.getAndSet(true)) return
-        pollThread = Thread({
+        synchronized(pollLock) {
+            if (running.getAndSet(true)) return
+            // 与 stopPolling 共用 pollLock：防止 stop 先置 false 后被 start 覆盖
+            // 新线程句柄时，stop 的 interrupt 打到新线程 → 轮询永久死亡且 running=true
+            val t = Thread({
             Logger.i("Room", "轮询检测启动，间隔 ${settings.pollInterval}s，首轮强制触发已开播房间")
             while (running.get()) {
                 // 重入保护：上一轮未结束则跳过本轮
@@ -567,13 +577,18 @@ object RoomManager {
                     Thread.sleep(settings.pollInterval.coerceIn(5, 3600) * 1000L)
                 } catch (_: InterruptedException) { break }
             }
-        }, "RoomPoll").also { it.isDaemon = true; it.start() }
+            }, "RoomPoll").also { it.isDaemon = true; it.start() }
+            pollThread = t
+        }
     }
 
     fun stopPolling() {
-        running.set(false)
-        pollThread?.interrupt()
-        pollThread = null
+        synchronized(pollLock) {
+            running.set(false)
+            // 先取本地句柄再置 null：两步都在锁内，杜绝 interrupt 打到新线程
+            pollThread?.interrupt()
+            pollThread = null
+        }
     }
 
     private fun pollOnce() {

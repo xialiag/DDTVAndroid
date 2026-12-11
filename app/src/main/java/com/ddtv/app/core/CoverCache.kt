@@ -18,7 +18,10 @@ object CoverCache {
     private const val MAX_NEGATIVE = 500
     @Volatile private var lastTrimAt = 0L
 
+    private val inited = java.util.concurrent.atomic.AtomicBoolean(false)
+
     fun init(context: android.content.Context) {
+        if (!inited.compareAndSet(false, true)) return
         dir = java.io.File(context.cacheDir, "covers").apply { mkdirs() }
     }
 

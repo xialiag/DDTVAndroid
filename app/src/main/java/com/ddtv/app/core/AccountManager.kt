@@ -48,7 +48,10 @@ object AccountManager {
     /** 当前二维码授权 URL(供"跳转B站确认"使用) */
     fun getCurrentQrUrl(): String = qrUrl
 
+    private val inited = java.util.concurrent.atomic.AtomicBoolean(false)
+
     fun init(context: Context) {
+        if (!inited.compareAndSet(false, true)) return
         prefs = context.getSharedPreferences("ddtv_settings", Context.MODE_PRIVATE)
         // 恢复登录态（纯本地读取，同步完成：WebView 加载后 UI 立刻可见）
         webCookie = prefs.getString("web_cookie", "") ?: ""

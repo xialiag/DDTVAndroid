@@ -40,6 +40,8 @@ class MainActivity : AppCompatActivity() {
     companion object {
         /** FFmpeg 版本日志进程级只打一次（Activity 重建不重复刷） */
         private val ffmpegVersionLogged = java.util.concurrent.atomic.AtomicBoolean(false)
+        /** 进程级一次性补传修守卫：Activity 被系统重建（onCreate 重跑）时不重复扫描/提交 */
+        private val pendingRecoveryDone = java.util.concurrent.atomic.AtomicBoolean(false)
 
         private const val REQ_NOTIFICATION = 1003
         private const val REQ_BATTERY = 1004
@@ -127,7 +129,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(webView)
         webView.loadUrl("file:///android_asset/index.html")
 
-        AccountManager.listener = object : AccountManager.Listener {
+        uiAccountListener = object : AccountManager.Listener {
             // uid 去重:AccountInit 启动恢复时会激活登录态 + 末尾"补一次通知"两次回调,
             // 后者仅用于刷新 UI 资料,不应重复提示"登录成功"(此前启动时日志出现两条)
             private var lastLoginPushUid = -1L
@@ -150,7 +152,7 @@ class MainActivity : AppCompatActivity() {
         // 挂接事件 → JS
         RoomManager.addListener(uiRoomListener)
         LiveRecorder.addListener(uiRecorderListener)
-        Logger.listener = object : Logger.Listener {
+        uiLoggerListener = object : Logger.Listener {
             override fun onLog(line: Logger.LogLine) {
                 bridge.pushLog(line.roomId, line.level, line.msg)
             }
@@ -159,17 +161,25 @@ class MainActivity : AppCompatActivity() {
         // 恢复上次未完成的修复任务（中断的修复自动继续）
         try { com.ddtv.app.core.RepairTaskManager.restorePending(this) } catch (_: Exception) {}
 
-        // 打开 App = 用户未退出：清除退出标记并确保保活任务在位，然后启动前台服务
-        com.ddtv.app.core.KeepAlive.markExited(this, false)
+        // 打开 App = 用户未退出：清除退出标记并确保保活任务在位，然后启动前台服务。
+        // 只在冷启动清：finishAndRemoveTask 之后 Activity 可能仍被系统重建
+        // （MY_PACKAGE_REPLACED/通知 PendingIntent），此时清标记会让退出意图被静默抹掉
+        if (savedInstanceState == null) com.ddtv.app.core.KeepAlive.markExited(this, false)
         if (RoomManager.settings.keepAliveJob) com.ddtv.app.core.KeepAlive.schedule(this) else com.ddtv.app.core.KeepAlive.cancel(this)
         startService(Intent(this, LiveService::class.java))
 
-        // 补提取：audioOnly 房间残留的未提取音频（进程被杀等场景），后台静默执行
-        com.ddtv.app.core.LiveRecorder.extractPendingAudioFiles()
-        // 补转封装：意外退出/中断残留的 flv(应转 mp4 未转)，后台静默补转
-        com.ddtv.app.core.LiveRecorder.remuxPendingFlvs()
-        // 补弹幕存档：异常退出残留的实时流水 jsonl(无正式 .json)读回生成存档
-        com.ddtv.app.core.RoomManager.recoverDanmakuJsonl()
+        // 补提取/补转封装/补弹幕存档：进程级只做一次。
+        // Activity 每被系统重建一次 onCreate 就重跑一轮：remuxPendingFlvs 没有
+        // 节流（extractPending 有 60s 节流），recoverDanmakuJsonl 是整目录 walk，
+        // 重建频繁时（多窗口/低内存回收）会反复扫描并重复提交修复任务。
+        if (pendingRecoveryDone.compareAndSet(false, true)) {
+            // 补提取：audioOnly 房间残留的未提取音频（进程被杀等场景），后台静默执行
+            com.ddtv.app.core.LiveRecorder.extractPendingAudioFiles()
+            // 补转封装：意外退出/中断残留的 flv(应转 mp4 未转)，后台静默补转
+            com.ddtv.app.core.LiveRecorder.remuxPendingFlvs()
+            // 补弹幕存档：异常退出残留的实时流水 jsonl(无正式 .json)读回生成存档
+            com.ddtv.app.core.RoomManager.recoverDanmakuJsonl()
+        }
 
         // 启动时打印 ffmpeg 引擎版本（调试日志：确认打包的是 v8 还是 v6）
         // 进程级只打一次：Activity 被系统重建(onCreate 重跑)时不再重复刷日志
@@ -223,6 +233,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val lastProgressPush = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+    // onDestroy 判等清空用：Android 不保证旧实例 destroy 早于新实例 create，
+    // 无条件置 null 会抹掉新实例刚注册的 listener
+    private var uiLoggerListener: Logger.Listener? = null
+    private var uiAccountListener: AccountManager.Listener? = null
 
     private val uiRecorderListener = object : LiveRecorder.Listener {
         override fun onStateChange(roomId: Long, state: String, file: String) {
@@ -384,10 +398,13 @@ class MainActivity : AppCompatActivity() {
         // 本 Activity（整个 View 树）→ 内存泄漏，且重建后旧实例仍收事件（重复回调）。
         try { RoomManager.removeListener(uiRoomListener) } catch (_: Exception) {}
         try { LiveRecorder.removeListener(uiRecorderListener) } catch (_: Exception) {}
-        if (Logger.listener != null) Logger.listener = null
+        // 单槽 listener 用"持有者判等"清空：Android 不保证旧实例的 onDestroy 早于
+        // 新实例的 onCreate（配置重建/多窗口/ROM 差异），若新实例已注册而旧实例再走
+        // onDestroy，无条件置 null 会把新实例的 listener 抹掉 → 日志/账号推送静默中断
+        if (Logger.listener === uiLoggerListener) Logger.listener = null
         // AccountManager 的 listener 同样捕获了 this（含 WebView）：单槽 var 不清会让
         // 旧 Activity 永不回收，且旧实例仍会向已销毁的 WebView 推登录/二维码事件
-        try { if (com.ddtv.app.core.AccountManager.listener != null) com.ddtv.app.core.AccountManager.listener = null } catch (_: Exception) {}
+        try { if (com.ddtv.app.core.AccountManager.listener === uiAccountListener) com.ddtv.app.core.AccountManager.listener = null } catch (_: Exception) {}
         // 释放桥的全局监听器（单槽 var 捕获 WebView），再销毁 WebView：
         // 否则残留 lambda 会持续向已销毁的 WebView 推事件（异常 + 整条 WebView 泄漏）
         try { bridge.release() } catch (_: Exception) {}

@@ -51,8 +51,21 @@ class LiveService : Service() {
         // 若不拦这里，会出现"已退出但仍有前台服务在跑"（无通知控制、耗电、无法关闭）。
         if (com.ddtv.app.core.KeepAlive.isExited(this)) {
             Logger.i("Service", "用户已退出，服务不再启动")
+            // 由 startForegroundService 拉起时（BootReceiver/KeepAlive/onTaskRemoved），
+            // Android 8+ 要求 5 秒内必须 startForeground，直接 stopSelf 不满足 → 系统必崩
+            // （RemoteServiceException）。先补一次前台再退出。
+            try { createChannel(); startForegroundCompat() } catch (_: Exception) {}
             stopSelf()
             return
+        }
+        // 核心单例幂等初始化：开机/保活冷启动路径没有 MainActivity，RoomManager 未 init
+        // 会导致第一轮轮询读 prefs/outputDir 抛 UninitializedPropertyAccessException。
+        try {
+            RoomManager.init(this)
+            com.ddtv.app.core.CoverCache.init(this)
+            AccountManager.init(this)
+        } catch (e: Exception) {
+            Logger.e("Service", "核心初始化失败: ${e.message}")
         }
         running = true
         createChannel()
@@ -77,6 +90,7 @@ class LiveService : Service() {
             Logger.w("Service", "获取 WakeLock 失败: ${e.message}")
         }
 
+        initialized = true
         // 通知刷新 + WakeLock 续期线程
         checkThread = Thread({
             while (running) {
@@ -170,7 +184,13 @@ class LiveService : Service() {
         super.onTaskRemoved(rootIntent)
     }
 
+    /** onCreate 是否完整执行过：提前 return 的实例（用户已退出分支）不走收尾 */
+    @Volatile private var initialized = false
+
     override fun onDestroy() {
+        // onCreate 中途 return 的实例（退出分支）没有监听器/线程/wakelock 可收，
+        // 无条件 stopAll 会把其他路径维系中的录制打断
+        if (!initialized) { super.onDestroy(); return }
         running = false
         // 服务被系统停止（非用户退出）时录制线程会失去保活、裸跑至 LMK；
         // 显式收尾：cancel + disconnect + 重置运行态（有产物的会落历史）

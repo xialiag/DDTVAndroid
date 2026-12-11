@@ -68,6 +68,11 @@ class KeepAliveJob : JobService() {
             KeepAlive.cancel(this)
             return false
         }
+        // 与 BootReceiver 同语义：关掉「开机自启」的用户不应被保活作业反复拉起
+        val autoStart = try {
+            getSharedPreferences("ddtv_settings", android.content.Context.MODE_PRIVATE).getBoolean("auto_start", true)
+        } catch (_: Exception) { true }
+        if (!autoStart) { Logger.i("KeepAlive", "保活任务：开机自启已关闭，跳过拉起"); return false }
         if (!com.ddtv.app.LiveService.isRunning()) {
             try {
                 val i = android.content.Intent(this, com.ddtv.app.LiveService::class.java)

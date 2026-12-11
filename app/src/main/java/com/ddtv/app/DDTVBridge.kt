@@ -65,16 +65,23 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     private fun errWith(e: Throwable?, prefix: String): String =
         JSONObject().apply { put("code", -1); put("msg", "$prefix: ${e?.message ?: "未知错误"}") }.toString()
 
+    // 本实例注册的单槽 listener 引用：release() 判等清空，
+    // 防止把新实例（重建后）刚注册的 listener 误抹
+    private var myRepairListener: (() -> Unit)? = null
+    private var myToastListener: ((String, String) -> Unit)? = null
+    private var myListenListener: ((Long, Boolean, String) -> Unit)? = null
     init {
         // 修复任务状态变化 → 推 JS 任务列表
-        com.ddtv.app.core.RepairTaskManager.listener = { pushRepairTasks() }
+        myRepairListener = { pushRepairTasks() }
+        com.ddtv.app.core.RepairTaskManager.listener = myRepairListener
         // 原生侧 toast → JS（用户可见的失败反馈，避免只剩日志）
-        com.ddtv.app.core.RoomManager.toastListener = { msg, level ->
+        myToastListener = { msg, level ->
             pushToJs(JSONObject().apply { put("type", "toast"); put("msg", msg); put("level", level) })
         }
+        com.ddtv.app.core.RoomManager.toastListener = myToastListener
         // 在线听直播状态变化 → 推 JS 更新按钮/提示(进程内播放器,不依赖 Service)
         com.ddtv.app.core.ListenPlayer.init(context)
-        com.ddtv.app.core.ListenPlayer.listener = { roomId, p, label ->
+        myListenListener = { roomId, p, label ->
             val card = com.ddtv.app.core.RoomManager.getRoom(roomId)
             pushToJs(JSONObject().apply {
                 put("type", "listen_status")
@@ -86,6 +93,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
                 put("label", label)
             }.toString())
         }
+        com.ddtv.app.core.ListenPlayer.listener = myListenListener
         applyScreenOn(RoomManager.settings.keepScreenOn)
         startMainWatchdog()
         startJsProbe()
@@ -1853,9 +1861,10 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
         released = true
         try { jsProbeThread?.interrupt() } catch (_: Exception) {}
         try { watchdogThread?.interrupt() } catch (_: Exception) {}
-        try { if (com.ddtv.app.core.RepairTaskManager.listener != null) com.ddtv.app.core.RepairTaskManager.listener = null } catch (_: Exception) {}
-        try { if (com.ddtv.app.core.RoomManager.toastListener != null) com.ddtv.app.core.RoomManager.toastListener = null } catch (_: Exception) {}
-        try { if (com.ddtv.app.core.ListenPlayer.listener != null) com.ddtv.app.core.ListenPlayer.listener = null } catch (_: Exception) {}
+        // 判等清空：新实例可能已注册，无条件置 null 会抹掉它的监听
+        try { if (com.ddtv.app.core.RepairTaskManager.listener === myRepairListener) com.ddtv.app.core.RepairTaskManager.listener = null } catch (_: Exception) {}
+        try { if (com.ddtv.app.core.RoomManager.toastListener === myToastListener) com.ddtv.app.core.RoomManager.toastListener = null } catch (_: Exception) {}
+        try { if (com.ddtv.app.core.ListenPlayer.listener === myListenListener) com.ddtv.app.core.ListenPlayer.listener = null } catch (_: Exception) {}
         danmakuQueue.clear()
     }
 
