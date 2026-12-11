@@ -61,7 +61,7 @@ function ic(name, size=16) {
 }
 
 /* ========== 状态 ========== */
-const state = { consoleTab:'log', view:'explorer', rooms:[], settings:null, account:null,
+const state = { _roomsSig:'', consoleTab:'log', view:'explorer', rooms:[], settings:null, account:null,
   currentRoom:null, danmakuRoom:null, followGroups:[], followUsers:[],
   followGroupId:null, files:[], qrImage:null, history:[], stats:null,
   theme:'system', listen:{active:false,playing:false,roomId:0,name:''}, _loginView:'main', _authTarget:null };
@@ -226,6 +226,7 @@ function switchView(view) {
   state.view = view;
   try { localStorage.setItem('ddtv_view', view); } catch(e){}
   state._roomsRendered = false;  // 主动切视图：列表重新播放入场动画
+  state._roomsSig = '';           // 强制下一次 updateRoomListPage 重建
   state._filesRendered = false;
   document.querySelectorAll('.ab-btn').forEach(b => b.classList.toggle('active', b.dataset.view === view));
   $('#sidebarTitle').textContent = VIEW_TITLES[view] || '';
@@ -440,7 +441,7 @@ function bestFileVariants(list) {
     return best;
   });
 }
-function filesSignature(list) { return list.map(f => f.name + '|' + f.size + '|' + f.mtime).join(';'); }
+function filesSignature(list) { return list.map(f => f.path + '|' + f.size + '|' + f.mtime).join(';'); }
 /* 文件卡片 HTML（列表/侧边栏/工具共用；封面失败回退占位） */
 function fileCardHtml(f, metaExtra) {
   // 优先本地封面（录制时保存的 _cover.jpg，content:// URI）；其次监控房间封面；再回退占位
@@ -871,15 +872,21 @@ function renderRoomDetail(rid, container) {
 }
 
 /* ========== 弹幕面板 ========== */
-/* 弹幕去重缓冲：5 秒窗口内相同 user+content 视为重复（最多保留 200 条） */
-const _dmDedup = [];
+/* 弹幕去重缓冲：5 秒窗口内相同 user+content 视为重复。
+ * Map 结构：O(1) 查重（原来是数组线性扫描，批内 50 条 × 200 次比较），
+ * 定期全量清扫替代逐条 shift。上限 200 条键。 */
+const _dmDedup = new Map();
+let _dmDedupLastSweep = 0;
 function isDupDanmaku(user, content) {
   const now = Date.now();
-  while (_dmDedup.length && now - _dmDedup[0].t > 5000) _dmDedup.shift();
+  if (now - _dmDedupLastSweep > 5000) {
+    _dmDedupLastSweep = now;
+    for (const [k, t] of _dmDedup) { if (now - t > 5000) _dmDedup.delete(k); else break; }
+  }
   const key = user + '|' + content;
-  if (_dmDedup.some(x => x.key === key)) return true;
-  _dmDedup.push({ key: key, t: now });
-  if (_dmDedup.length > 200) _dmDedup.shift();
+  if (_dmDedup.has(key)) return true;
+  _dmDedup.set(key, now);
+  if (_dmDedup.size > 200) _dmDedup.delete(_dmDedup.keys().next().value);
   return false;
 }
 function renderDanmakuPanel() {
@@ -945,7 +952,10 @@ function switchDanmakuRoom(rid) { state.danmakuRoom = Number(rid); try { localSt
 function ensureDmPlaceholder(stream, text) {
   if (!stream) return null;
   let e = stream.querySelector('.dm-empty');
-  if (!e) { e = document.createElement('div'); e.className = 'dm-empty'; stream.appendChild(e); }
+  // 新建/重定位都放回首位：弹幕条目 append 到末尾，占位在末尾会沉到
+  // 500 条之外，用户清空/断流后看不到状态提示
+  if (!e) { e = document.createElement('div'); e.className = 'dm-empty'; stream.insertBefore(e, stream.firstChild); }
+  else if (stream.firstChild !== e) stream.insertBefore(e, stream.firstChild);
   e.textContent = text || '';
   e.style.display = '';
   return e;
@@ -1004,7 +1014,11 @@ function appendDanmaku(dm, noScroll, skipDedup) {
   const el=document.createElement('div'); el.className='dm-item '+cls;
   el.innerHTML=`<span class="dm-time">${fmtTime(dm.time)}</span><span class="dm-user">${esc(dm.user)}</span>
     <span class="dm-content" ${color}>${esc(dm.content)}${dm.extra?' <span class="txt-warn">'+esc(dm.extra)+'</span>':''}</span>`;
-  stream.appendChild(el); while(stream.children.length>500) stream.removeChild(stream.firstChild);
+  stream.appendChild(el);
+  // 只按弹幕条目计数淘汰：children 计数会把 dm-empty 占位一起逐出，
+  // 清空/断流后占位会被追加到末尾（500 条之后），状态提示从视野里消失
+  let n = stream.querySelectorAll('.dm-item').length;
+  while (n > 500) { const first = stream.querySelector('.dm-item'); if (!first) break; first.remove(); n--; }
   if(!noScroll) stream.scrollTop=stream.scrollHeight;
 }
 
@@ -2165,12 +2179,15 @@ function onNativeEvent(evt) {
   // 单条脏数据不应中断整个事件处理
   try {
     switch(evt.type) {
-    case 'rooms_changed': refreshRooms(); if(state.view==='history') renderHistoryPanel(); break;
-    case 'room_update': refreshRoomById(evt.roomId); break;
+    case 'rooms_changed': state._roomsSig=''; refreshRooms(); if(state.view==='history') renderHistoryPanel(); break;
+    case 'room_update': state._roomsSig=''; refreshRoomById(evt.roomId); break;
     case 'danmaku':
       // 批量推送(items 数组,300ms 窗口合并):批量渲染免逐条滚动回流
       if (evt.items) {
         const stream=$('#dmStream');
+        // 空态占位的查找提到循环外：原来每条 appendDanmaku 内部各做一次
+        // querySelector，批内 N 条 = O(N²) 选择器调用，高峰期阻塞主线程
+        if (stream) { const empty = stream.querySelector('.dm-empty'); if (empty) empty.style.display='none'; }
         for (let i=0;i<evt.items.length;i++) appendDanmaku(evt.items[i],true);
         if (stream && evt.items.length) stream.scrollTop=stream.scrollHeight;
       } else if (evt.item) appendDanmaku(evt.item);
@@ -2285,11 +2302,22 @@ function refreshRooms() {
   if (window.innerWidth > 991) renderSidebar();
 }
 /** 列表页静默刷新（不重播动画、保持滚动） */
+/* 房间列表内容签名：5s 静默刷新无变化时跳过 innerHTML 全量重建
+ * （每房间约 10 节点 + 8 个监听器，重建还会打断进行中的 550ms 长按手势） */
+function roomsSignature() {
+  return (state.rooms||[]).map(r =>
+    r.roomId+'|'+r.liveStatus+'|'+r.recState+'|'+r.name+'|'+(r.title||'')+'|'+(r.cover?'1':'0')+
+    '|'+(r.recSpeed||0)+'|'+(r.danmakuCount||0)).join(';') + '#' + (state.currentRoom||0);
+}
 function updateRoomListPage() {
   if (state._roomSearch) return;  // 搜索UP页守卫
   const body = $('#editorBody');
   const list = body.querySelector('.page-list');
   if (!list) { renderEditor(); return; }
+  // 签名不变直接跳过：列表页停留时房间全程未变，每 5s 仍重建一次纯属浪费
+  const sig = roomsSignature();
+  if (sig === state._roomsSig) return;
+  state._roomsSig = sig;
   list.classList.add('no-anim');
   // 同上：滚动容器是 #editorBody
   const scroller = body;   // body 就是 $('#editorBody')
