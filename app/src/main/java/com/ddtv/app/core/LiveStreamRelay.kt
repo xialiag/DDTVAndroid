@@ -127,16 +127,17 @@ object LiveStreamRelay {
                 val firstSize = s.chunks.first().size
                 val overSize = s.endAbs - s.startAbs > MAX_BUFFER_BYTES
                 val minReaderOffset = s.activeReaders.minOfOrNull { it.offset } ?: Long.MAX_VALUE
-                // 只保护"还没落后太多"的读者：
-                // 原判据 firstEnd > minReaderOffset 在有读者时恒为真（读者通常紧跟写入端），
-                // 于是只有超过 12MB 硬顶才肯淘汰，单房间稳态占用是设计值的 2 倍（多房间叠加易触发 LMK）。
-                // 现在：读者滞后 < 半个上限才保护；滞后过大说明它读不过来，由 poll 返回 null 让它重连。
+                // 读者保护必须带硬上限，否则会退化成"永不淘汰"：
+                // 读者通常紧跟写入端（readerLag 只有几十 KB），若判据是
+                // `if (!overSize || protectReader) break`，protectReader 恒真 → 永远 break，
+                // 缓冲随录制时长无界增长（单房间可持续涨到数百 MB）。
                 val readerLag = if (minReaderOffset == Long.MAX_VALUE) 0L else (s.endAbs - minReaderOffset)
-                val protectReader = minReaderOffset != Long.MAX_VALUE && readerLag < MAX_BUFFER_BYTES / 2
-                // 注意：不要为"包含关键帧的块"设永久保护。
-                // 关键帧会不断被新的 IDR 取代，若死守旧块会导致 startAbs 永不前进、
-                // 缓冲无界增长，且 attach 会被旧偏移拖住。
-                // 起播点由 attach() 的"音频 tag > 关键帧"逻辑保证，不需要在这里介入。
+                val hardCap = MAX_BUFFER_BYTES * 2
+                val beyondHardCap = s.endAbs - s.startAbs > hardCap
+                val protectReader = minReaderOffset != Long.MAX_VALUE &&
+                        readerLag < MAX_BUFFER_BYTES / 2 && !beyondHardCap
+                // 注意：不要为"包含关键帧的块"设永久保护（关键帧会被新 IDR 取代，
+                // 死守会导致 startAbs 永不前进）。起播点由 attach() 的音频 tag 优先逻辑保证。
                 if (!overSize || protectReader) break
                 s.startAbs += firstSize
                 s.chunks.removeFirst()
@@ -257,7 +258,13 @@ object LiveStreamRelay {
     }
 
     /** 播放端游标 */
-    class Reader(val roomId: Long, var offset: Long)
+    /**
+     * 播放端游标。**绑定创建它的 RoomStream**：
+     * begin() 在会话重启时会替换 rooms 里的对象，若 poll 每次按 roomId 重新查，
+     * 旧读者就会操作到新对象（offset 与 startAbs 完全不匹配 → 读到错位数据或空）。
+     * 绑定引用后，poll 发现「rooms 已换成别的对象」即返回 null 让调用方重连。
+     */
+    class Reader(val roomId: Long, var offset: Long, internal val stream: RoomStream)
 
     /** 播放端接入：返回「FLV 头 + 关键帧窗口」，并登记到 activeReaders */
     fun attach(roomId: Long): Pair<Reader, ByteArray>? {
@@ -317,7 +324,7 @@ object LiveStreamRelay {
                 out.write(rewritten)
             }
             out.write(body)
-            val r = Reader(roomId, s.endAbs)
+            val r = Reader(roomId, s.endAbs, s)
             s.activeReaders.add(r)
             return r to out.toByteArray()
         }
@@ -338,10 +345,12 @@ object LiveStreamRelay {
 
     fun detach(reader: Reader) {
         val roomId = reader.roomId
+        val s = reader.stream
         synchronized(lock) {
-            val s = rooms[roomId] ?: return
             s.activeReaders.remove(reader)
-            if (s.activeReaders.isEmpty() && !LiveRecorder.isRecordingRoom(roomId)) rooms.remove(roomId)
+            // 只在该对象仍是当前会话时才回收房间（已被 begin 替换的旧对象随 GC 消失）
+            if (rooms[roomId] === s && s.activeReaders.isEmpty()
+                && !LiveRecorder.isRecordingRoom(roomId)) rooms.remove(roomId)
         }
     }
 
@@ -353,9 +362,10 @@ object LiveStreamRelay {
      * 此时返回 [RESYNC] 标记，让上层断开并重新 attach（从新关键帧重新起播）。
      */
     fun poll(r: Reader): ByteArray? {
-        // 对象已移除（无读者时 end() 会这么做）：返回空，由 server 的 isEnded 判断收尾
-        val s = rooms[r.roomId] ?: return ByteArray(0)
+        val s = r.stream
         synchronized(lock) {
+            // 会话已被重建（begin 替换）或房间已删除：该读者属于上一代，让其重连
+            if (rooms[r.roomId] !== s) return null
             if (r.offset < s.startAbs) {
                 // 读者落后太多：要读的数据已被淘汰。直接跳过会在 FLV tag 链中留下空洞，
                 // 解码器报 "Invalid NAL unit size"/"Packet mismatch" → 画面卡死。

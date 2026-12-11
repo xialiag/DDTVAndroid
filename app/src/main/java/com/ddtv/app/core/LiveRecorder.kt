@@ -162,9 +162,16 @@ object LiveRecorder {
 
     fun hasOpenSegment(roomId: Long): Boolean = openSegments.contains(roomId)
 
-    /** 该房间当前是否以 FLV 形态录制（听直播复用录制流的前提：中继只支持 FLV 字节流） */
+    /**
+     * 该房间当前是否可复用录制流（听直播的前提：中继只支持 FLV 字节流）。
+     *
+     * 除了 recMode=="flv"，还必须确认中继确有会话：HLS 段开始时会对该房间调
+     * LiveStreamRelay.end()，而 recMode 直到 hlsSegment 内部才被改成 "hls" ——
+     * 这中间的窗口里若用户点"听直播"，只判 recMode 会走复用分支，结果
+     * waitForStream 白等 15 秒才 503（用户看到"连接中…"十几秒）。
+     */
     fun isFlvRecording(roomId: Long): Boolean =
-        synchronized(running) { running[roomId]?.card?.recMode == "flv" }
+        synchronized(running) { running[roomId]?.card?.recMode == "flv" } && LiveStreamRelay.hasData(roomId)
 
     /** 记录本次会话已产生可用产物（分段被阈值删除不影响该标记） */
     private fun markHadProduct(roomId: Long) {

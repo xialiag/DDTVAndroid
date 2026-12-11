@@ -221,6 +221,13 @@ object RoomManager {
      * removeRoom/updateRoom/轮询等所有房间操作；且锁内同步分发监听器在多线程下有死锁面。
      */
     private fun finalizeAddedCard(card: RoomCard) {
+        // 锁定期间的网络补全可能耗时几十秒；这段时间里用户可能已把该房间删掉。
+        // 不校验就会把卡 saveRooms() 写回 prefs（删了又复活），并 ensureRecording
+        // 起一个没人管的孤儿录制线程（不在 rooms 里，轮询安全网也扫不到）。
+        if (rooms[card.roomId] !== card) {
+            Logger.i("Room", "房间 ${card.roomId} 已在补全期间被移除，跳过后续启动")
+            return
+        }
         // 补全主播名/标题（room_init 不含名字；不取的话录制目录会先用"房间 X"占位）
         // 失败也不阻塞添加：名字会在轮询/手动刷新时补上，占位目录随后自动迁移
         try {
@@ -233,10 +240,15 @@ object RoomManager {
                 card.areaName = detail.area
                 card.areaId = detail.areaId
                 card.popularity = detail.online
-                saveRooms()
-                notifyRoomsChanged()
+                // 再次校验：getRoomDetail 期间房间也可能被删
+                if (rooms[card.roomId] === card) {
+                    saveRooms()
+                    notifyRoomsChanged()
+                }
             }
         } catch (_: Exception) {}
+        // 启停前最后确认一次
+        if (rooms[card.roomId] !== card) return
         // 添加时已真实开播(status=1) → 立即启动弹幕/录制，不等下一轮轮询；
         // 轮播(2)不录制不连弹幕，等真实开播
         // 并把 liveStatusPrev 置为已开播，避免首轮轮询重复触发"开播了"事件
