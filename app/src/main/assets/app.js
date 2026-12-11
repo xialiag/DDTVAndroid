@@ -213,7 +213,7 @@ function updateLayout() {
 }
 window.addEventListener('resize', updateLayout);
 
-const VIEW_TITLES = { explorer:'直播监控', danmaku:'弹幕', files:'录制文件', data:'数据统计', history:'录制历史', tools:'修复工具', account:'账号管理', settings:'设置', log:'运行日志' };
+const VIEW_TITLES = { explorer:'直播监控', danmaku:'弹幕', files:'录制文件', data:'数据统计', history:'录制历史', tools:'修复工具', account:'账号管理', settings:'设置', log:'运行日志', console:'调试控制台' };
 
 function switchView(view) {
   if (view === state.view) {
@@ -568,8 +568,137 @@ function renderEditor() {
       <span class="toolbar-text">运行日志（自动落盘保留7天；崩溃日志在设置-调试里）</span></div>
       <div class="log-panel" id="logPanel"></div>`;
     loadLogs();
+  } else if (v === 'console') {
+    tabs.innerHTML = '<div class="tab active">调试控制台</div>' +
+      `<button class="btn btn-sec btn-sm" style="margin-left:auto;margin-right:8px;align-self:center" onclick="consoleReload()">${ic('refresh',12)} 重载界面</button>`;
+    renderConsole();
   }
 }
+
+/* ========== 调试控制台 ==========
+ * 排查真机问题的最后一道工具：不必连 DebugServer / adb，
+ * 直接在 WebView 里看 state、执行任意 JS、观察实时日志。
+ * 注意：执行的是同上下文 JS（不是原生层），可以调用 window 上的一切函数与 AndroidBridge。 */
+function renderConsole() {
+  const body = $('#editorBody'); if (!body) return;
+  body.innerHTML = `<div class="console-wrap">
+    <div class="console-tools">
+      <button class="btn btn-sec btn-sm" onclick="consoleQuick('state')">${ic('data',12)} state 快照</button>
+      <button class="btn btn-sec btn-sm" onclick="consoleQuick('rooms')">${ic('tv',12)} 房间摘要</button>
+      <button class="btn btn-sec btn-sm" onclick="consoleQuick('timers')">${ic('clock',12)} 定时器</button>
+      <button class="btn btn-sec btn-sm" onclick="consoleQuick('dom')">${ic('file',12)} DOM 统计</button>
+      <button class="btn btn-sec btn-sm" onclick="consoleQuick('help')">${ic('send',12)} 用法</button>
+      <button class="btn btn-danger-sec btn-sm" style="margin-left:auto" onclick="consoleClear()">${ic('trash',12)} 清空</button>
+    </div>
+    <div class="console-out" id="consoleOut"></div>
+    <div class="console-in">
+      <textarea id="consoleInput" class="console-input" rows="2" spellcheck="false"
+        placeholder="输入 JS 后回车执行，Shift+Enter 换行。例如：state.rooms.length"></textarea>
+      <button class="btn btn-primary" onclick="runConsole()">执行</button>
+    </div>
+  </div>`;
+  const ta = $('#consoleInput');
+  if (ta) ta.addEventListener('keydown', e => {
+    // Enter 执行；Shift/Ctrl+Enter 插入换行（WebView 里 textarea 默认行为要显式处理）
+    if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); runConsole(); }
+  });
+  consoleEcho('调试控制台已就绪。state 可在下方直接访问。', 'note');
+  // 首次进入把最近日志尾部带过来，省得来回切页
+  try {
+    const list = JSON.parse(AndroidBridge.getLogs(20));
+    if (Array.isArray(list)) list.slice(-12).forEach(l => consoleEcho(`[${l.level}] ${l.msg}`, l.level === 'error' ? 'err' : (l.level === 'warn' ? 'warn' : 'dim')));
+  } catch(e) {}
+}
+
+function consoleEcho(text, cls) {
+  const out = $('#consoleOut'); if (!out) return;
+  const el = document.createElement('div');
+  el.className = 'console-line ' + (cls || '');
+  el.textContent = String(text);
+  out.appendChild(el);
+  while (out.children.length > 400) out.removeChild(out.firstChild);
+  out.scrollTop = out.scrollHeight;
+}
+
+function consoleClear() {
+  const out = $('#consoleOut'); if (out) out.innerHTML = '';
+}
+
+function fmtConsole(v) {
+  if (v === undefined) return 'undefined';
+  if (v === null) return 'null';
+  if (typeof v === 'string') return v;
+  if (typeof v === 'function') return 'ƒ ' + (v.name || 'anonymous') + '()';
+  try {
+    const s = JSON.stringify(v, null, 1);
+    return s === undefined ? String(v) : s;
+  } catch (e) { return String(v); }
+}
+
+function runConsole() {
+  const ta = $('#consoleInput'); if (!ta) return;
+  const code = ta.value.trim();
+  if (!code) return;
+  consoleEcho('> ' + code, 'in');
+  try {
+    // 用 indirect eval 不行（拿不到同上下文函数），这里就是页面上下文，直接 eval
+    const r = (0, eval)(code);
+    if (r && typeof r.then === 'function') {
+      consoleEcho('… Promise', 'dim');
+      r.then(v => consoleEcho(fmtConsole(v), 'ok')).catch(e => consoleEcho('✗ Promise 拒绝: ' + (e && e.stack || e), 'err'));
+    } else {
+      consoleEcho(fmtConsole(r), 'ok');
+    }
+  } catch (e) {
+    consoleEcho('✗ ' + (e && (e.stack || e.message) || e), 'err');
+  }
+  ta.select();
+}
+
+/* 定时器句柄记录：方便控制台里 stopTimers() 一次性停掉轮询（排查"页面还在后台刷新"时用） */
+if (!window.__timerIds) {
+  window.__timerIds = [];
+  const _si = window.setInterval, _st = window.setTimeout;
+  window.setInterval = function(fn, ms, ...a) { const id = _si(fn, ms, ...a); window.__timerIds.push({ kind:'interval', id, ms }); return id; };
+  window.setTimeout = function(fn, ms, ...a) { const id = _st(fn, ms, ...a); return id; };  // timeout 不记录（太多）
+  window.stopTimers = function() {
+    const n = window.__timerIds.length;
+    window.__timerIds.forEach(t => clearInterval(t.id));
+    window.__timerIds = [];
+    return n;
+  };
+}
+
+function consoleQuick(kind) {
+  try {
+    if (kind === 'state') {
+      consoleEcho('state =', 'in');
+      consoleEcho(fmtConsole(state), 'ok');
+    } else if (kind === 'rooms') {
+      const rows = (state.rooms || []).map(r => `#${r.roomId} ${r.name} live=${r.liveStatus} rec=${r.recState} dm=${r.danmakuOpen ? 1 : 0}`);
+      consoleEcho(rows.join('\n') || '(无房间)', 'ok');
+    } else if (kind === 'timers') {
+      consoleEcho(`活动 interval: ${(window.__timerIds || []).map(t => t.ms + 'ms').join(', ') || '无'}
+调用 stopTimers() 可全部停止`, 'ok');
+    } else if (kind === 'dom') {
+      consoleEcho(`节点总数: ${document.querySelectorAll('*').length}
+房间卡片: ${document.querySelectorAll('.task-item').length}
+弹幕行: ${document.querySelectorAll('#dmStream .dm-item').length}
+当前视图: ${state.view}`, 'ok');
+    } else if (kind === 'help') {
+      consoleEcho([
+        '可用快捷：',
+        '  state / state.rooms / state.settings —— 全局状态',
+        '  window.__bridgeCalls —— 未注册桥方法的调用记录（mock/排障用）',
+        '  stopTimers() —— 停掉所有轮询 interval',
+        '  location.reload() —— 重载界面（等价左侧"重载界面"）',
+        '  Object.keys(window).filter(k=>k.startsWith("_")) —— 内部调试函数'
+      ].join('\n'), 'note');
+    }
+  } catch (e) { consoleEcho('✗ ' + e, 'err'); }
+}
+
+function consoleReload() { try { location.reload(); } catch(e){} }
 
 /* 编辑器内房间列表页（宽屏窄屏统一；点击卡片进入详情） */
 function renderRoomListPage() {
@@ -2008,7 +2137,10 @@ function onNativeEvent(evt) {
       if (evt.roomId != null && Number(evt.roomId) !== Number(state.danmakuRoom)) break;
       updateDmConn(!!evt.connected, evt.msg);
       break;
-    case 'log': if(state.view==='log') appendLogDirect(evt.roomId,evt.level,evt.msg); break;
+    case 'log':
+      if (state.view==='log') appendLogDirect(evt.roomId,evt.level,evt.msg);
+      else if (state.view==='console') consoleEcho(`[${evt.level}] ${evt.msg}`, evt.level==='error'?'err':(evt.level==='warn'?'warn':'dim'));
+      break;
     case 'account_changed': loadAccount(); break;
     case 'qrcode': renderQrcode(evt); break;
     case 'files_changed': loadFiles(); if(state.view==='tools') renderToolsPanel(); else if(state.view==='files'){ updateFileListPageSilent(); renderSidebar(); } break;

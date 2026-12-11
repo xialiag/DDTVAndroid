@@ -280,9 +280,10 @@ class MainActivity : AppCompatActivity() {
             javaScriptEnabled = true
             domStorageEnabled = true
             allowFileAccess = true   // 加载 assets 需要
-            // file:// 源下再收紧两档：默认值随 API 版本漂移，显式关闭 =
-            // 即使前端出现未转义注入，也拿不到 content:// 与其他 file:// 文件
-            allowContentAccess = false
+            // 封面/缩略图全部是 FileProvider 的 content:// URI（CoverCache.uriFor），
+            // 关掉 contentAccess 会让所有本地图片变成空白 —— 前端看起来就像"改坏了"。
+            // 所以 content:// 必须允许；只收紧 JS 侧的 file:// 跨源读取。
+            allowContentAccess = true
             allowFileAccessFromFileURLs = false
             allowUniversalAccessFromFileURLs = false
             setSupportZoom(false)
