@@ -1018,9 +1018,9 @@ function renderDataPanel() {
       <div class="stat-card"><div class="sc-label">直播中</div><div class="sc-value txt-accent">${s.live||0}</div></div>
       <div class="stat-card"><div class="sc-label">录制中</div><div class="sc-value txt-error">${s.recording||0}</div></div>
       <div class="stat-card"><div class="sc-label">录制历史</div><div class="sc-value">${s.historyCount||0}</div></div>
-      <div class="stat-card"><div class="sc-label">今日文件</div><div class="sc-value">${s.todayFiles||0}<small> 个</small></div></div>
-      <div class="stat-card"><div class="sc-label">今日大小</div><div class="sc-value">${fmtSize(s.todayBytes||0)}</div></div>
-      <div class="stat-card"><div class="sc-label">存储占用</div><div class="sc-value">${fmtSize(s.totalBytes||0)}</div></div>
+      <div class="stat-card"><div class="sc-label">今日文件</div><div class="sc-value">${s.pending?'—':(s.todayFiles||0)}<small> 个</small></div></div>
+      <div class="stat-card"><div class="sc-label">今日大小</div><div class="sc-value">${s.pending?'—':fmtSize(s.todayBytes||0)}</div></div>
+      <div class="stat-card"><div class="sc-label">存储占用</div><div class="sc-value">${s.pending?'—':fmtSize(s.totalBytes||0)}</div></div>
       <div class="stat-card"><div class="sc-label">弹幕屏蔽词</div><div class="sc-value">${state.settings&&state.settings.blockBarrage?(state.settings.blockBarrage.split('|').length):0}<small> 个</small></div></div>
     </div>
     <div class="btn-row">
@@ -1037,9 +1037,9 @@ function updateStatsPanel() {
   vals[1].textContent = s.live||0;
   vals[2].textContent = s.recording||0;
   vals[3].textContent = s.historyCount||0;
-  vals[4].innerHTML = `${s.todayFiles||0}<small> 个</small>`;
-  vals[5].textContent = fmtSize(s.todayBytes||0);
-  vals[6].textContent = fmtSize(s.totalBytes||0);
+  vals[4].innerHTML = `${s.pending?'—':(s.todayFiles||0)}<small> 个</small>`;
+  vals[5].textContent = s.pending?'—':fmtSize(s.todayBytes||0);
+  vals[6].textContent = s.pending?'—':fmtSize(s.totalBytes||0);
   vals[7].innerHTML = `${state.settings&&state.settings.blockBarrage?(state.settings.blockBarrage.split('|').length):0}<small> 个</small>`;
 }
 

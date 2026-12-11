@@ -29,7 +29,7 @@ app/src/main/
 ├── assets/
 │   ├── index.html        # VSCode 风格 UI 骨架(标题栏/活动栏/侧边栏/编辑器/状态栏)
 │   ├── app.css           # 设计令牌(顶部 :root)+ 深/浅双主题,卡片规范 .task-item/.vc-item
-│   └── app.js            # 视图渲染 + 桥调用;ICONS 图标集;11 个活动视图(含调试控制台)
+│   └── app.js            # 视图渲染 + 桥调用;ICONS 图标集;9 个活动视图
 ├── java/com/ddtv/app/
 │   ├── MainActivity.kt   # WebView 宿主、权限、启动检查更新/补提取/调试服务器、任务恢复
 │   ├── DDTVBridge.kt     # JS↔Kotlin 桥(约 60 个接口)
