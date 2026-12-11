@@ -178,6 +178,16 @@ object RepairTaskManager {
                         notifyChanged()
                         continue
                     }
+                    // 双检：上面判过 cancelled 后到这里之间，用户可能刚好点了取消
+                    // （cancel() 看 state 仍是 pending，queue.remove 失败但已置 cancelled）。
+                    // 不再检查就会把 state 覆盖回 running，FFmpeg 白跑一遍。
+                    if (t.cancelled) {
+                        t.state = "cancelled"
+                        t.error = "已取消"
+                        t.finishTime = System.currentTimeMillis()
+                        notifyChanged()
+                        continue
+                    }
                     t.state = "running"
                     notifyChanged()
                     FFmpegRepair.repairAsync(t.input, t.mode, t.id) { output, err ->

@@ -63,8 +63,8 @@ object FFmpegRemux {
     /** 构造音频提取命令（封面/容错/重编码可组合） */
     private fun audioCmd(input: String, output: String, cover: File?, title: String, artist: String, day: String, tolerant: Boolean, reencode: Boolean): String {
         val sb = StringBuilder()
-        sb.append("-y -i \"").append(input).append('"')
-        if (cover != null && cover.exists()) sb.append(" -i \"").append(cover.absolutePath).append('"')
+        sb.append("-y -i ").append(FFmpegRepair.quote(input))
+        if (cover != null && cover.exists()) sb.append(" -i ").append(FFmpegRepair.quote(cover.absolutePath))
         if (cover != null && cover.exists()) sb.append(" -map 0:a -map 1:v -c:a copy -c:v mjpeg -disposition:v attached_pic")
         else if (reencode) sb.append(" -map 0:a -c:a aac -b:a 192k")
         else sb.append(" -vn -c:a copy")
@@ -72,7 +72,7 @@ object FFmpegRemux {
         if (title.isNotBlank()) sb.append(" -metadata title=\"").append(escMeta(title)).append('"')
         if (artist.isNotBlank()) sb.append(" -metadata artist=\"").append(escMeta(artist)).append('"')
         sb.append(" -metadata date=\"").append(day).append('"')
-        sb.append(" -metadata album=\"B站直播录制\" -movflags +faststart \"").append(output).append('"')
+        sb.append(" -metadata album=\"B站直播录制\" -movflags +faststart ").append(FFmpegRepair.quote(output))
         return sb.toString()
     }
 

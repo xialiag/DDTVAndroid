@@ -162,12 +162,14 @@ object LiveStreamRelay {
         var pos = 0
         // 流首部的 FLV 头（9 字节 header + 4 字节 prevTagSize0）不是 tag，
         // 若不跳过，"F"(0x46) 处 type 判定失败会逐字节扫，导致后续 tag 全部错位、关键帧识别不到
-        // 只有流首块（绝对偏移 0）才跳过 FLV 头。
-        // 注意不能用 "s.flvHeader == null" 作条件：feed() 在调用 parseTags 之前
-        // 就已经把 flvHeader 赋好值了，那样条件恒为 false，会把流头当 tag 解析，
-        // 后续所有 tag 全部错位（表现为监听端 15 秒超时 / 无声）。
-        if (baseAbs == 0L && data.size >= 13 &&
-            data[0] == 'F'.code.toByte() && data[1] == 'L'.code.toByte() && data[2] == 'V'.code.toByte()) {
+        // 跳 FLV 流头（9 字节 header + 4 字节 prevTagSize0）。
+        // 不能只用 baseAbs==0 作为条件：分段录制（"cut"/按大小/按时长分割）时会**建立新连接**，
+        // B 站会重新下发 FLV 头，而 relay 的绝对偏移不是 0 —— 不跳过就会把
+        // 'F' 当 tag type 逐字节扫，之后所有 tag 全部错位（监听端超时/无声）。
+        // 用 version 字节(==1) 降低"数据流中恰好出现 FLV 三字节"的误判概率。
+        if (data.size >= 13 &&
+            data[0] == 'F'.code.toByte() && data[1] == 'L'.code.toByte() &&
+            data[2] == 'V'.code.toByte() && data[3].toInt() == 1) {
             pos = 13
         }
         while (pos + 11 <= data.size) {

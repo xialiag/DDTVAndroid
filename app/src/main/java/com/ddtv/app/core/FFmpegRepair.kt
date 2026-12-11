@@ -25,10 +25,18 @@ object FFmpegRepair {
     /** 构造修复命令（任务系统与同步版共用）
      * 注意：ffmpeg-kit-full（非 GPL 构建）不含 libx264，转码只能用内置编码器 mpeg4（Android 播放器兼容）。
      */
+    /**
+     * ffmpeg 命令参数转义。
+     * 录制文件由 sanitize 生成（引号已替换），但 scanAndRepairFlv 会扫描用户手动放进
+     * 录制目录的文件、repairFile 也接受任意录制目录内路径 —— 文件名合法地可以含双引号，
+     * 不转义会让 -i 的引号提前闭合，命令语义被破坏（报 Unrecognized option）。
+     */
+    fun quote(s: String): String = "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
     fun buildCommand(input: String, mode: String, output: String): String = when (mode) {
-        "repair" -> "-y -err_detect ignore_err -i \"$input\" -c copy -movflags +faststart \"$output\""
-        "transcode" -> "-y -err_detect ignore_err -i \"$input\" -c:v mpeg4 -q:v 3 -c:a aac -movflags +faststart \"$output\""
-        else -> "-y -err_detect ignore_err -i \"$input\" -c copy -movflags +faststart \"$output\""
+        "repair" -> "-y -err_detect ignore_err -i ${quote(input)} -c copy -movflags +faststart ${quote(output)}"
+        "transcode" -> "-y -err_detect ignore_err -i ${quote(input)} -c:v mpeg4 -q:v 3 -c:a aac -movflags +faststart ${quote(output)}"
+        else -> "-y -err_detect ignore_err -i ${quote(input)} -c copy -movflags +faststart ${quote(output)}"
     }
 
     /** 从 ffmpeg 全量输出里提取真正的报错（跳过版本/配置横幅），取最后的错误行，失败时兜底取末尾 */
@@ -58,7 +66,7 @@ object FFmpegRepair {
         val f = File(path)
         if (!f.exists() || f.length() < 13) return false
         return try {
-            val session = com.arthenica.ffmpegkit.FFmpegKit.execute("-v error -i \"$path\" -map 0 -f null -")
+            val session = com.arthenica.ffmpegkit.FFmpegKit.execute("-v error -i ${quote(path)} -map 0 -f null -")
             val log = session.allLogsAsString ?: ""
             session.returnCode.value == 0 &&
                 !(log.contains("rror") || log.contains("Invalid") || log.contains("illegal") || log.contains("Error at"))
