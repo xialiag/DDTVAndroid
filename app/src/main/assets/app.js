@@ -509,7 +509,7 @@ function renderSidebar() {
         <div class="ri-body"><div class="ri-top"><span class="ri-name">${esc(r.name)}</span></div>
         <div class="ri-title">${r.liveStatus===1?'在线':'离线'}</div></div></div>`).join('') || '<div class="sb-empty">请先添加房间</div>';
     body.querySelectorAll('.room-item').forEach(el => {
-      el.onclick = () => { state.danmakuRoom = Number(el.dataset.rid); renderSidebar(); renderEditor(); };
+      el.onclick = () => { switchDanmakuRoom(Number(el.dataset.rid)); renderSidebar(); };
     });
   } else if (v === 'files') {
     loadFiles();
@@ -549,7 +549,10 @@ function renderEditor() {
     }
   } else if (v === 'danmaku') {
     tabs.innerHTML = '<div class="tab active">弹幕</div>';
-    if (!state.danmakuRoom) state.danmakuRoom = state.rooms[0]?.roomId||null;
+    // 恢复的弹幕房间可能已被删除：不校验会让面板永远停在"未连接"（推送按 roomId 过滤）
+    if (!state.danmakuRoom || !state.rooms.some(r => r.roomId === state.danmakuRoom)) {
+      state.danmakuRoom = state.rooms[0]?.roomId || null;
+    }
     if (!state.danmakuRoom) { body.innerHTML = '<div class="detail-empty"><div class="empty-icon">'+ic('send',28)+'</div><div class="empty-hint-title">请先添加房间</div><div class="empty-hint-sub">在监控页添加房间后即可查看弹幕</div></div>'; return; }
     renderDanmakuPanel();
   } else if (v === 'files') {
@@ -800,7 +803,14 @@ function refreshDanmakuStatus() {
   } catch(e){}
 }
 
-function switchDanmakuRoom(rid) { state.danmakuRoom = Number(rid); try { localStorage.setItem('ddtv_dmroom', String(rid)); } catch(e){} renderEditor(); }
+function switchDanmakuRoom(rid) {
+  state.danmakuRoom = Number(rid);
+  // 去重缓冲按 user+content 计时 5s：不随房间重置会把"上一条房间刚发过的同样内容"
+  // 误判成重复，切房后头几条弹幕直接不显示
+  try { _dmDedup.clear(); } catch(e){}
+  try { localStorage.setItem('ddtv_dmroom', String(rid)); } catch(e){}
+  renderEditor();
+}
 /** 确保弹幕区有占位节点（占位现在常驻，仅通过 display 切换显示） */
 function ensureDmPlaceholder(stream, text) {
   if (!stream) return null;
@@ -1289,6 +1299,12 @@ function renderRepairTasks(tasks) {
 function loadFiles() {
   try{state.files=JSON.parse(AndroidBridge.getRecordFiles());}catch(e){state.files=[];}
   state.filesBest = bestFileVariants(state.files);
+  // 多选集合剪枝：文件被删除/转封装改名后残留的 path 会让"全选"计数与列表
+  // 长度不一致（判断"是否已全选"永远为假），批量操作还会对不存在的文件发请求
+  try {
+    const alive = new Set((state.filesBest||[]).map(f => f.path));
+    [..._fileSel].forEach(p => { if (!alive.has(p)) _fileSel.delete(p); });
+  } catch(e){}
   // 注意：不重置 _filesSig —— 它记录“已渲染内容”的签名，由 updateFileListPageSilent 对比后更新
 }
 function renderFileDetail(path, container) {

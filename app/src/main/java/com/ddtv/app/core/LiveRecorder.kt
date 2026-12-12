@@ -142,6 +142,13 @@ object LiveRecorder {
     }
 
     private val running = HashMap<Long, RecTask>()
+    /**
+     * 正在收尾（recordLoop 已结束、run() 的 finally 尚未完成）的房间。
+     * stop() 只从 running 移除就返回，线程仍可能在 fixFlvTail/历史通知；
+     * 此时立刻 start 新任务，run() 顶部的 card.files.clear() 会清掉旧段正在
+     * 处理的文件记录 → 该段历史条目丢失。
+     */
+    private val finishing = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
 
     class RecTask(val card: RoomCard) {
         val cancel = AtomicBoolean(false)
@@ -295,6 +302,10 @@ object LiveRecorder {
     fun start(card: RoomCard): Boolean {
         synchronized(running) {
             if (running.containsKey(card.roomId)) return false
+            if (finishing.contains(card.roomId)) {
+                Logger.w("Recorder", "[${card.name}] 上一段仍在收尾，暂不允许开始")
+                return false
+            }
             val task = RecTask(card)
             running[card.roomId] = task
             task.thread = Thread({ run(task) }, "Rec-${card.roomId}").apply { start() }
@@ -366,12 +377,17 @@ object LiveRecorder {
             // 异常收尾也迁移占位目录（此时流已断，无打开句柄，可安全改名）
             try { RoomManager.migratePlaceholderFolder(card, force = true) } catch (_: Exception) {}
         } finally {
-            // 条件移除：若期间已重新 start（新任务入 map），不要误删新任务
-            val removed = synchronized(running) { running.remove(card.roomId, task) }
-            if (removed) {
-                // 录制侧收尾必须同时结束中继会话：异常退出（未走正常 end() 分支）时
-                // RoomStream 连同 6~12MB 缓冲会永久留在 rooms 里，且不再有任何路径回收它
-                try { LiveStreamRelay.end(card.roomId) } catch (_: Exception) {}
+            finishing.add(card.roomId)
+            try {
+                // 条件移除：若期间已重新 start（新任务入 map），不要误删新任务
+                val removed = synchronized(running) { running.remove(card.roomId, task) }
+                if (removed) {
+                    // 录制侧收尾必须同时结束中继会话：异常退出（未走正常 end() 分支）时
+                    // RoomStream 连同 6~12MB 缓冲会永久留在 rooms 里，且不再有任何路径回收它
+                    try { LiveStreamRelay.end(card.roomId) } catch (_: Exception) {}
+                }
+            } finally {
+                finishing.remove(card.roomId)
             }
         }
     }

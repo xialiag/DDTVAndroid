@@ -477,8 +477,8 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
         Thread({
             val ok = LiveRecorder.start(card)
             if (!ok) {
-                pushLog(roomId, "warn", "录制启动失败")
-                pushToJs("""{"type":"toast","msg":"录制启动失败，请查看运行日志","level":"err"}""")
+                pushLog(roomId, "warn", "录制启动失败（可能上一段正在收尾，请稍后重试）")
+                pushToJs("""{"type":"toast","msg":"录制启动失败：上一段可能正在收尾，请稍后重试","level":"warn"}""")
             }
         }, "StartRec").start()
         return """{"code":1,"msg":"已启动"}"""
@@ -1749,23 +1749,34 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             val arr = JSONArray(midsJson)
             if (arr.length() == 0) return """{"code":-1,"msg":"未勾选用户"}"""
             Thread({
-                // 兼容旧格式（纯 mid 数字数组）与新格式（[{mid, roomId}]，直播中的 UP 带房间号）
-                val first = arr.opt(0)
-                if (first is Number) {
-                    val uids = mutableListOf<Long>()
-                    for (i in 0 until arr.length()) uids.add(arr.optLong(i))
-                    val added = RoomManager.addRoomsBatch(uids)
-                    pushLog(0, "info", "关注导入完成，新增 $added 个房间")
-                } else {
-                    val items = mutableListOf<Pair<Long, Long>>()
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        items.add(o.optLong("mid") to o.optLong("roomId"))
+                // 线程体必须自带 try：addRoomsBatch 内部有网络/串行化操作，
+                // 异常穿出 Thread.run 会直接崩进程，且 UI 永远停在"导入中…"
+                try {
+                    // 兼容旧格式（纯 mid 数字数组）与新格式（[{mid, roomId}]，直播中的 UP 带房间号）
+                    val first = arr.opt(0)
+                    if (first is Number) {
+                        val uids = mutableListOf<Long>()
+                        for (i in 0 until arr.length()) {
+                            val v = arr.optLong(i)
+                            if (v > 0L) uids.add(v)   // optLong 对非数字返回 0，过滤避免加出 uid=0 的房间
+                        }
+                        val added = RoomManager.addRoomsBatch(uids)
+                        pushLog(0, "info", "关注导入完成，新增 $added 个房间")
+                    } else {
+                        val items = mutableListOf<Pair<Long, Long>>()
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            val mid = o.optLong("mid")
+                            if (mid > 0L) items.add(mid to o.optLong("roomId"))
+                        }
+                        val added = RoomManager.addRoomsBatchWithRoomIds(items)
+                        pushLog(0, "info", "关注导入完成，新增 $added 个房间")
                     }
-                    val added = RoomManager.addRoomsBatchWithRoomIds(items)
-                    pushLog(0, "info", "关注导入完成，新增 $added 个房间")
+                    pushToJs("""{"type":"rooms_changed"}""")
+                } catch (e: Exception) {
+                    pushLog(0, "err", "关注导入失败: ${e.message}")
+                    pushToJs("""{"type":"toast","msg":"关注导入失败: ${e.message ?: "未知错误"}","level":"err"}""")
                 }
-                pushToJs("""{"type":"rooms_changed"}""")
             }, "ImportFollow").start()
             """{"code":1,"msg":"导入中…"}"""
         } catch (e: Exception) {
