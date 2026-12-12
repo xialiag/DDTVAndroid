@@ -157,6 +157,10 @@ object LiveRecorder {
         @Volatile var conn: HttpURLConnection? = null
         /** 断流重试计数（跨分段累计，避免每次分段重置导致无限重连） */
         @Volatile var retryCount = 0
+        /** 最近一次分段结束时的 HTTP 状态码（0=非 HTTP 失败）：用于限制 4xx 的换线次数 */
+        @Volatile var lastHttpCode = 0
+        /** 连续 4xx 换线次数：4xx 不随分段重置，避免"线路 1→2→1→2"无限循环 */
+        @Volatile var httpFailCount = 0
         /** 当前录制线路 URL（Listen 听直播据此选不同 CDN host 错开，避免同节点并发取流） */
         @Volatile var streamUrl: String = ""
         /** 本次录制会话是否曾产生过可用产物（分段被阈值删除后仍为 true，用于停止时判断是否要落历史/弹幕） */
@@ -541,6 +545,23 @@ object LiveRecorder {
                     if (!retryDelay(task, 2000)) break
                 }
                 "retry_exhausted" -> {
+                    // 4xx 不能无限换线：404（流不存在/被拒）换线必然同样失败，
+                    // 原实现 lines.size>1 就 continue → 线路 1→2→1→2 无限循环，
+                    // 每轮新建 0 字节文件再删，日志刷屏且永远不触发"结束"
+                    val http = task.lastHttpCode
+                    if (http in 400..499) {
+                        task.httpFailCount++
+                        val giveUp = http == 404 || task.httpFailCount >= 3
+                        if (giveUp) {
+                            val hint = if (http == 404) "取流被拒 HTTP 404（可能直播已结束或当前网络被 B 站风控）"
+                                       else "取流被拒 HTTP $http（可能被 B 站风控/防盗链拦截）"
+                            Logger.w("Recorder", "[${card.name}] $hint，结束本次录制")
+                            try { RoomManager.pushToast("[${card.name}] $hint", "err") } catch (_: Exception) {}
+                            notifyLiveEndedIfProduct(task, card.files.toList(), "stream_$http")
+                            break
+                        }
+                        Logger.w("Recorder", "[${card.name}] 取流 HTTP $http（第 ${task.httpFailCount} 次），换线重试")
+                    }
                     // 备线切换：还有未尝试的线路则换线重试，否则结束（原版多条 url_info 备线）
                     if (lines.size > 1) {
                         Logger.w("Recorder", "[${card.name}] 当前线路异常，切换备线重试")
@@ -969,6 +990,8 @@ object LiveRecorder {
                             // 原实现 retryCount 永不清零，一场长直播抖 3 次后之后每次断流都直接
                             // retry_exhausted（换线也不重置），表现为"直播还在却不再录制"。
                             if (task.retryCount != 0) task.retryCount = 0
+                            if (task.httpFailCount != 0) task.httpFailCount = 0
+                            if (task.lastHttpCode != 0) task.lastHttpCode = 0
                             stopWatch.add(read)
                             card.recSize += read
                             card.recSpeed = stopWatch.speed()
@@ -996,6 +1019,7 @@ object LiveRecorder {
             }
             // HTTP 4xx（常见 403 防盗链/地址过期）：重试同一条线路没有意义，立即收尾让外层换备线
             if (httpCode in 400..499) {
+                task.lastHttpCode = httpCode
                 stopWatch.stop()
                 finishSegment(card, file)
                 return "retry_exhausted"
