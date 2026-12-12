@@ -561,6 +561,8 @@ object BiliLiveApi {
      */
     fun sendDanmaku(roomId: Long, text: String): Pair<Boolean, String> {
         if (text.isBlank()) return false to "弹幕内容为空"
+        // B 站弹幕上限 20 字：超长必被服务端拒绝（错误码还很模糊），本地先给明确提示
+        if (text.length > 20) return false to "弹幕最多 20 个字"
         val acc = AccountManager.account ?: return false to "未登录"
         if (acc.csrf.isEmpty()) return false to "缺少登录凭证(csrf)，请重新登录"
         return try {

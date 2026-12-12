@@ -180,7 +180,8 @@ object RoomManager {
     fun addRoom(input: String): Int {
         val id = input.trim()
         if (!id.all { it.isDigit() }) return -1
-        val num = id.toLong()
+        // 20 位以上的纯数字串会让 toLong 抛 NumberFormatException（未经 catch 的调用链直接崩）
+        val num = id.toLongOrNull() ?: return -1
         // 网络请求（roomInit / uid→roomId）放到锁外：原实现整段持 lock，弱网时
         // 阻塞 removeRoom/updateRoom/批量导入等所有房间操作。
         val already = rooms.values.find { it.roomId == num || (it.shortId != 0L && it.shortId == num) }
@@ -516,6 +517,9 @@ object RoomManager {
         // addRoom/updateRoom/轮询全部排队，且 removeRoom 由同步桥调用 → WebView 一起卡住。
         val card = synchronized(lock) {
             danmakuBuffer.remove(roomId)  // 清理弹幕缓冲，释放内存
+            liveDanmakuCount.remove(roomId)
+            liveDanmakuCapped.remove(roomId)
+            liveDanmakuFiles.remove(roomId)?.let { try { it.delete() } catch (_: Exception) {} }
             danmakuCooldown.remove(roomId)  // 否则重新添加该房间时冷却会错误生效
             danmakuStatus.remove(roomId)
             rooms.remove(roomId)
@@ -1016,12 +1020,28 @@ object RoomManager {
     val danmakuBuffer = ConcurrentHashMap<Long, java.util.concurrent.ConcurrentLinkedDeque<DanmakuItem>>()
     /** 实时弹幕流水文件(roomId → 当天 danmu_<HH-mm-ss>.jsonl):每条弹幕/礼物即时追加,防 buffer 丢失 */
     private val liveDanmakuFiles = ConcurrentHashMap<Long, java.io.File>()
+    /**
+     * 每房间本场已落盘弹幕条数。长直播（热门房 50~100 条/秒 × 6 小时）能到百万级，
+     * saveDanmakuFile 是"整文件读入 → 建 List → 建 JSONArray → 4 份 CSV 过滤副本"，
+     * 百万条时峰值数百 MB 必 OOM。到上限后停止追加并留日志（已录部分照常存档）。
+     */
+    private val liveDanmakuCount = ConcurrentHashMap<Long, Int>()
+    private const val MAX_LIVE_DANMAKU = 100_000
+    private val liveDanmakuCapped = ConcurrentHashMap<Long, Boolean>()
 
     /** 弹幕/礼物到达即追加写实时流水(每行一条 JSON);仅录制会话内落盘——未录制时只看弹幕不存档。
      *  写入失败静默不影响主流程 */
     fun appendLiveDanmaku(item: DanmakuItem) {
         // 未录制不落盘：导入监控/只看弹幕面板时不应产生 danmu_*.jsonl(礼物同此规则)
         if (!LiveRecorder.isRecording(item.roomId)) return
+        val n = liveDanmakuCount.getOrDefault(item.roomId, 0)
+        if (n >= MAX_LIVE_DANMAKU) {
+            if (liveDanmakuCapped.putIfAbsent(item.roomId, true) == null) {
+                Logger.w("Room", "房间 ${item.roomId} 弹幕落盘已达上限 $MAX_LIVE_DANMAKU 条，后续不再记录（不影响面板显示）")
+                notifyLog(item.roomId, "warn", "弹幕落盘已达上限（$MAX_LIVE_DANMAKU 条），后续弹幕不再写入存档")
+            }
+            return
+        }
         try {
             val f = liveDanmakuFiles.getOrPut(item.roomId) {
                 val card = rooms[item.roomId]
@@ -1037,6 +1057,7 @@ object RoomManager {
                 put("content", item.content); put("color", item.color); put("extra", item.extra)
             }.toString()
             f.appendText(line + "\n")
+            liveDanmakuCount[item.roomId] = n + 1
         } catch (_: Exception) {}
     }
 
@@ -1112,6 +1133,8 @@ object RoomManager {
         if (items.isEmpty()) {
             try { liveF.delete() } catch (_: Exception) {}
             liveDanmakuFiles.remove(card.roomId)
+            liveDanmakuCount.remove(card.roomId)
+            liveDanmakuCapped.remove(card.roomId)
             return
         }
         try {
@@ -1177,6 +1200,8 @@ object RoomManager {
             // 实时流水已并入正式存档,清理;异常退出未走此分支的 jsonl 由启动补档兜底
             try { liveF?.delete() } catch (_: Exception) {}
             liveDanmakuFiles.remove(card.roomId)
+            liveDanmakuCount.remove(card.roomId)
+            liveDanmakuCapped.remove(card.roomId)
         } catch (e: Exception) {
             Logger.w("Room", "弹幕存档失败: ${e.message}")
         }
