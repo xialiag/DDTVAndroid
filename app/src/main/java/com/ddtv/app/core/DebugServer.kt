@@ -181,6 +181,7 @@ object DebugServer {
                 route == "/crash" -> respond(sock, crashRoute(query), if (query.contains("view=")) "text/plain" else "application/json")
                 route == "/room" -> respond(sock, roomJson(query), "application/json")
                 route == "/stats" -> respond(sock, RoomManager.getStats().toString(), "application/json")
+                route == "/net" -> respond(sock, Http.statsJson(), "application/json")
                 else -> respond(sock, statusHtml(), "text/html")
             }
         } catch (_: Exception) {

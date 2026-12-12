@@ -19,6 +19,36 @@ object Http {
         "Bilibili/8980200 (Android ${android.os.Build.VERSION.RELEASE}; ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}; com.bilibili.app.blue; 8980200) " +
             "Dalvik/2.1.0 (Linux; U; Android ${android.os.Build.VERSION.RELEASE}; Build/${android.os.Build.ID})"
 
+    // ===== 请求频率探针 =====
+    // B 站风控按"每分钟请求数"判定；把真实频率暴露出来，才能区分代码问题与
+    // 房间数/多设备叠加把量打超（原来只能靠猜）
+    private val reqWindowStart = java.util.concurrent.atomic.AtomicLong(0)
+    private val reqInWindow = java.util.concurrent.atomic.AtomicInteger(0)
+    private val reqLastWindow = java.util.concurrent.atomic.AtomicInteger(0)
+    private val reqPeak = java.util.concurrent.atomic.AtomicInteger(0)
+    private const val WINDOW_MS = 60_000L
+
+    private fun countRequest() {
+        val now = System.currentTimeMillis()
+        val start = reqWindowStart.get()
+        if (start == 0L) { reqWindowStart.compareAndSet(0L, now); return }
+        if (now - start >= WINDOW_MS) {
+            if (reqWindowStart.compareAndSet(start, now)) {
+                val lw = reqInWindow.getAndSet(1)
+                reqLastWindow.set(lw)
+                if (lw > reqPeak.get()) reqPeak.set(lw)
+            }
+        } else {
+            reqInWindow.incrementAndGet()
+        }
+    }
+
+    fun statsJson(): String = org.json.JSONObject().apply {
+        put("perMin", reqInWindow.get())
+        put("lastMin", reqLastWindow.get())
+        put("peak", reqPeak.get())
+    }.toString()
+
     /** 非 2xx 响应：带状态码，供上层识别 412/403 风控并触发指纹刷新 */
     class HttpException(val code: Int, url: String, body: String) :
         java.io.IOException("HTTP $code ${url.substringBefore('?')} ${body.replace(Regex("\\s+"), " ").take(120)}")
@@ -97,6 +127,7 @@ object Http {
                 doOutput = true
             }
             conn.outputStream.use { it.write(body) }
+            countRequest()
             return decodeStream(conn, openStream(conn))
         } catch (e: Exception) {
             val code = try { conn?.responseCode } catch (_: Exception) { null }
@@ -145,6 +176,7 @@ object Http {
                 }
             }
             if (body != null) conn.outputStream.use { it.write(body) }
+            countRequest()
             return decodeStream(conn, openStream(conn))
         } catch (e: Exception) {
             // 非 2xx 一定要带状态码与响应体片段：只报 FileNotFoundException 时

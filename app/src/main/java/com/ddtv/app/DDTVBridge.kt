@@ -528,7 +528,13 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
 
     /** 轮询健康：前端据此区分"确实 0 个在播"与"状态获取失败" */
     @JavascriptInterface
-    fun getPollHealth(): String = try { RoomManager.pollHealthJson() } catch (e: Exception) { """{"stale":false,"lastOkAt":0,"failStreak":0}""" }
+    fun getPollHealth(): String = try {
+        val h = org.json.JSONObject(RoomManager.pollHealthJson())
+        val net = org.json.JSONObject(com.ddtv.app.core.Http.statsJson())
+        h.put("reqPerMin", net.optInt("perMin"))
+        h.put("reqPeak", net.optInt("peak"))
+        h.toString()
+    } catch (e: Exception) { """{"stale":false,"lastOkAt":0,"failStreak":0}""" }
 
     @JavascriptInterface
     fun getSettings(): String {

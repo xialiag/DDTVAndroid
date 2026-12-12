@@ -2032,8 +2032,12 @@ function updateStatusbar() {
   $('#sbDot').className='sb-dot'+(rec>0?' run':'');
   // 轮询陈旧（接口 4xx/断网）时，房间列表可能是旧快照：显示"状态未知"，
   // 避免把"获取失败"显示成"0 个直播间"让用户以为房间被删/后台坏了
-  let stale=false;
-  try { const h=JSON.parse(AndroidBridge.getPollHealth()); stale=!!h.stale; } catch(e){}
+  let stale=false, reqPerMin=0;
+  try {
+    const h=JSON.parse(AndroidBridge.getPollHealth());
+    stale=!!h.stale; reqPerMin=Number(h.reqPerMin)||0;
+    state._reqPerMin = reqPerMin;
+  } catch(e){}
   state._pollStale = stale;
   const liveN=(state.rooms||[]).filter(r=>r.liveStatus===1||r.liveStatus===2).length;
   $('#sbWatch').textContent = stale
@@ -2042,7 +2046,8 @@ function updateStatusbar() {
   if (stale) $('#sbWatch').classList.add('txt-warn'); else $('#sbWatch').classList.remove('txt-warn');
   const s=state.settings;
   if(s){
-    $('#sbPoll').textContent='轮询 '+s.pollInterval+'s';
+    // 顺带暴露真实 API 频率：B 站按每分钟请求数风控，用户能直接看到是否超量
+    $('#sbPoll').textContent='轮询 '+s.pollInterval+'s'+(reqPerMin>0?(' · '+reqPerMin+' req/min'):'');
     // 状态栏"挂机中"：总闸开 + 已登录 + 有在播房间才真正上报（未登录不会上报，不显示避免误导）
     const logged=!!(state.account&&state.account.logged);
     const hbRooms=(state.rooms||[]).filter(x=>x.liveStatus===1).length;
