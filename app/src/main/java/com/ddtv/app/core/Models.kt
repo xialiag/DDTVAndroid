@@ -16,6 +16,9 @@ data class AppSettings(
     var defaultQuality: Int = 10000,     // 默认清晰度
     var autoRecordDefault: Boolean = true,   // 新房间默认自动录制
     var splitByTitle: Boolean = false,   // 标题变化分割
+    /** 房间多时自动降频（>10 房间 30s、>20 房间 60s）。关掉则严格按 pollInterval 跑，
+     *  代价是请求量随房间数线性增长、更容易触发 B 站频率风控 */
+    var autoThrottle: Boolean = true,
     var splitSeconds: Long = 0,          // 按时长分割(秒, 0=关)
     var splitSizeMB: Long = 0,           // 按大小分割(MB, 0=关)
     var minFileSizeMB: Long = 0,         // 自动清理阈值:小于该大小的文件删除(0=关)
@@ -52,6 +55,7 @@ data class AppSettings(
         put("defaultQuality", defaultQuality)
         put("autoRecordDefault", autoRecordDefault)
         put("splitByTitle", splitByTitle)
+        put("autoThrottle", autoThrottle)
         put("splitSeconds", splitSeconds)
         put("splitSizeMB", splitSizeMB)
         put("minFileSizeMB", minFileSizeMB)

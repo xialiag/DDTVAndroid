@@ -1536,6 +1536,8 @@ function renderSettings() {
     <h2>监控</h2>
     <div class="switch-row"><div class="sw-text"><div class="sw-label">轮询间隔</div><div class="sw-desc">检测开播状态的频率（房间多建议 30~60 秒，过于频繁可能触发 B 站风控）</div></div>
       <div class="sw-right"><div id="setPoll"></div></div></div>
+    <div class="switch-row"><div class="sw-text"><div class="sw-label">房间多时自动降频</div><div class="sw-desc">&gt;10 房间轮询至少 30 秒、&gt;20 房间至少 60 秒，降低被 B 站风控的概率；关闭则严格按上方间隔</div></div>
+      <label class="switch"><input type="checkbox" id="setAutoThrottle" onchange="saveSettings()"><span class="slider"></span></label></div>
     <h2>录制</h2>
     <div class="switch-row"><div class="sw-text"><div class="sw-label">默认自动录制</div><div class="sw-desc">新添加房间默认开播自动录制</div></div>
       <label class="switch"><input type="checkbox" id="setAuto" onchange="saveSettings()"><span class="slider"></span></label></div>
@@ -1631,6 +1633,7 @@ function renderSettings() {
     String(s?s.danmakuSubFormat||'srt':'srt'), ()=>saveSettings());
   if(s) { $('#setAuto').checked=s.autoRecord;
     $('#setAppend').checked=s.flvAppendOnReconnect!==false;
+    $('#setAutoThrottle').checked=s.autoThrottle!==false;
     $('#setSplitTitle').checked=s.splitByTitle; $('#setSplitH').value=s.splitSeconds?Math.round(s.splitSeconds/3600):0;
     $('#setSplitG').value=s.splitSizeMB?Math.round(s.splitSizeMB/1024):0; $('#setRemux').checked=s.remuxAfterLive; $('#setRepDel').checked=s.repairDeleteSource!==false; $('#setHeartGlobal').checked=s.heartbeatGlobal;
     updateHeartBadges(s);
@@ -1659,6 +1662,7 @@ function saveSettings() {
     quality: num($('#setQn').dataset.value) || prev.quality || 10000,
     recordMode: $('#setMode').dataset.value || prev.recordMode || 'auto',
     splitByTitle:$('#setSplitTitle').checked,
+    autoThrottle:$('#setAutoThrottle').checked,
     splitSeconds: Math.max(0, num($('#setSplitH').value)*3600),
     splitSizeMB: Math.max(0, num($('#setSplitG').value)*1024),
     remuxAfterLive:$('#setRemux').checked,remindLive:$('#setRemind').checked,

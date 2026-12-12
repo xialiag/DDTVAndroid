@@ -546,6 +546,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
             put("saveCover", s.saveCover)
             put("minFileSizeMB", s.minFileSizeMB)
             put("splitByTitle", s.splitByTitle)
+            put("autoThrottle", s.autoThrottle)
             put("splitSeconds", s.splitSeconds)
             put("splitSizeMB", s.splitSizeMB)
             put("remuxAfterLive", s.remuxAfterLive)
@@ -595,6 +596,7 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
                 // 前端键名 autoRecord 对应 AppSettings.autoRecordDefault（历史命名差异）
                 autoRecordDefault = o.optBoolean("autoRecord", autoRecordDefault)
                 saveCover = o.optBoolean("saveCover", saveCover)
+                autoThrottle = o.optBoolean("autoThrottle", autoThrottle)
                 minFileSizeMB = o.optLong("minFileSizeMB", minFileSizeMB).let { if (it < 0) 0 else it }
                 splitByTitle = o.optBoolean("splitByTitle", splitByTitle)
                 // 负分割值没有语义且会写进 prefs；上限 24h/100GB 防手滑输入超大值

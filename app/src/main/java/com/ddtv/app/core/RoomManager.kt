@@ -620,7 +620,7 @@ object RoomManager {
                     // 轮询本身仍随间隔线性增长。>10 房间至少 30s、>20 房间至少 60s，
                     // 把稳态请求量压在 B 站安全区间（用户手动设更小也按此下限走）
                     val roomCount = rooms.size
-                    val autoMin = when {
+                    val autoMin = if (!settings.autoThrottle) 0L else when {
                         roomCount > 20 -> 60L
                         roomCount > 10 -> 30L
                         else -> 0L
@@ -1315,6 +1315,7 @@ object RoomManager {
             defaultQuality = prefs.getInt("quality_default", 10000),
             autoRecordDefault = prefs.getBoolean("auto_record_default", true),
             splitByTitle = prefs.getBoolean("split_by_title", false),
+            autoThrottle = prefs.getBoolean("auto_throttle", true),
             splitSeconds = prefs.getLong("split_seconds", 0),
             splitSizeMB = prefs.getLong("split_size_mb", 0),
             minFileSizeMB = prefs.getLong("min_file_size_mb", 0),
@@ -1355,6 +1356,7 @@ object RoomManager {
             .putInt("quality_default", settings.defaultQuality)
             .putBoolean("auto_record_default", settings.autoRecordDefault)
             .putBoolean("split_by_title", settings.splitByTitle)
+            .putBoolean("auto_throttle", settings.autoThrottle)
             .putLong("split_seconds", settings.splitSeconds)
             .putLong("split_size_mb", settings.splitSizeMB)
             .putLong("min_file_size_mb", settings.minFileSizeMB)

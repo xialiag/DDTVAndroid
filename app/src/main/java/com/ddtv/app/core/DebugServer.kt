@@ -312,6 +312,7 @@ object DebugServer {
         val s = RoomManager.settings
         sb.append(",\"settings\":{\"pollInterval\":${s.pollInterval},\"autoRecordDefault\":${s.autoRecordDefault},")
             .append("\"remuxAfterLive\":${s.remuxAfterLive},\"heartbeatGlobal\":${s.heartbeatGlobal},")
+            .append("\"autoThrottle\":${s.autoThrottle},")
             .append("\"outputDir\":\"${esc(RoomManager.outputDir.path)}\"}")
         sb.append('}')
         return sb.toString()
