@@ -1603,7 +1603,7 @@ function renderSettings() {
       <label class="switch"><input type="checkbox" id="setKeepScreen" onchange="saveSettings()"><span class="slider"></span></label></div>
     <div class="switch-row"><div class="sw-text"><div class="sw-label">后台保活设置</div><div class="sw-desc">系统应用信息页允许自启动/后台运行,详见「常见问题」</div></div>
       <div class="sw-right"><button class="btn btn-sec btn-sm" onclick="openAppBackgroundSettings()">去设置</button></div></div>
-    <div class="switch-row"><div class="sw-text"><div class="sw-label">进程保活兜底</div><div class="sw-desc">服务被系统强杀后自动拉起（系统限制最短检查周期 15 分钟；正常回收/划掉任务仍会立即恢复）。关闭可减少后台唤醒</div></div>
+    <div class="switch-row"><div class="sw-text"><div class="sw-label">进程保活兜底</div><div class="sw-desc">服务被系统强杀后自动拉起（系统限制最短检查周期 15 分钟；正常回收/划掉任务仍会立即恢复）。<b>建议保持开启</b>——关闭后进程被杀不会自动恢复，表现为"后台掉线、录制中断"</div></div>
       <label class="switch"><input type="checkbox" id="setKeepAlive" onchange="saveSettings()"><span class="slider"></span></label></div>
     <h2>调试</h2>
     <div class="switch-row"><div class="sw-text"><div class="sw-label">调试服务器</div><div class="sw-desc">局域网可查看运行状态与日志，默认关闭</div></div>

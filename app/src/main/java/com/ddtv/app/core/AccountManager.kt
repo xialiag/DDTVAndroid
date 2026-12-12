@@ -49,9 +49,22 @@ object AccountManager {
     fun getCurrentQrUrl(): String = qrUrl
 
     private val inited = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val initLock = Any()
 
     fun init(context: Context) {
-        if (!inited.compareAndSet(false, true)) return
+        if (inited.get()) return
+        synchronized(initLock) {
+            if (inited.get()) return
+            try {
+                doInit(context)
+                inited.set(true)
+            } catch (e: Exception) {
+                Logger.e("Account", "初始化失败，将在下次启动重试: ${e.message}")
+            }
+        }
+    }
+
+    private fun doInit(context: Context) {
         prefs = context.getSharedPreferences("ddtv_settings", Context.MODE_PRIVATE)
         // 恢复登录态（纯本地读取，同步完成：WebView 加载后 UI 立刻可见）
         webCookie = prefs.getString("web_cookie", "") ?: ""

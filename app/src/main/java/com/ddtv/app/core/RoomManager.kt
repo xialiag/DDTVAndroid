@@ -86,16 +86,40 @@ object RoomManager {
     private val inited = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var initAt = System.currentTimeMillis()
 
-    /** 幂等初始化：LiveService/BootReceiver 冷启动路径（无 Activity）也会调，
-     * 与 MainActivity 的重复调用靠 CAS 去重，先到者生效 */
+    private val initLock = Any()
+
+    /**
+     * 幂等初始化：LiveService/BootReceiver 冷启动路径（无 Activity）也会调。
+     *
+     * 关键：只有**初始化成功**才置 inited。原实现先 CAS 置位再干活，一旦首次调用
+     * 中途抛异常（如 CE 未解锁导致目录操作失败），后续所有调用都被跳过 →
+     * rooms 永久为空 → 状态栏"0 个直播间"、开播不触发录制，且无法自愈。
+     */
     fun init(context: Context) {
-        if (!inited.compareAndSet(false, true)) return
+        if (inited.get()) return
+        synchronized(initLock) {
+            if (inited.get()) return
+            try {
+                doInit(context)
+                inited.set(true)
+            } catch (e: Exception) {
+                // 允许下次（Activity 启动 / 下一轮服务重建）重试
+                Logger.e("Room", "初始化失败，将在下次启动重试: ${e.message}")
+            }
+        }
+    }
+
+    private fun doInit(context: Context) {
         prefs = context.getSharedPreferences("ddtv_settings", Context.MODE_PRIVATE)
         appContext = context.applicationContext
         // 优先恢复用户选择的录制目录，无效则回退应用私有目录。
         // 回退必须留痕：「配置说 A、实际写 B」的静默漂移会让用户以为设置页的路径生效了。
         val saved = prefs.getString("output_dir", "") ?: ""
-        val fallback = java.io.File(context.getExternalFilesDir(null), "DDTV").apply { mkdirs() }
+        // getExternalFilesDir 在 CE 未解锁（开机早期）/SD 卡不可用时返回 null：
+        // 直接 File(null, "DDTV") 会退化成相对路径 "DDTV"（当前工作目录不可写），
+        // 后续录制全部失败且报错隐蔽。必须回退到内部私有目录。
+        val externalBase = context.getExternalFilesDir(null) ?: context.filesDir
+        val fallback = java.io.File(externalBase, "DDTV").apply { mkdirs() }
         outputDir = if (saved.isNotEmpty()) {
             val want = java.io.File(saved)
             want.takeIf { it.isDirectory || it.mkdirs() } ?: run {
@@ -109,6 +133,20 @@ object RoomManager {
             }
         } else fallback
         loadSettings()
+        // 一次性迁移（0.7.85）：0.7.79 及更早的"设置整体替换"缺陷会把一批开关
+        // 静默写成 false 并持久化。其中 keep_alive_job 关闭后，进程被系统杀掉
+        // 就不会再有 JobScheduler 兜底拉起 —— 用户感知就是"后台莫名其妙没了、
+        // 录制中断、重新打开状态栏是旧的"。检测到曾被写坏就恢复默认并留痕。
+        try {
+            if (!prefs.getBoolean("migrated_keepalive_v85", false)) {
+                prefs.edit().putBoolean("migrated_keepalive_v85", true).apply()
+                if (!settings.keepAliveJob) {
+                    settings = settings.copy(keepAliveJob = true)
+                    prefs.edit().putBoolean("keep_alive_job", true).apply()
+                    Logger.w("Room", "检测到后台保活曾被旧版本的设置缺陷关闭，已恢复为开启（可在设置中关闭）")
+                }
+            }
+        } catch (_: Exception) {}
         loadRooms()
         // 启动清理：迁移上次会话遗留的占位目录（名字已持久化的房间），避免 Room<id> 目录堆积
         try { rooms.values.forEach { migratePlaceholderFolder(it) } } catch (_: Exception) {}

@@ -19,10 +19,19 @@ object CoverCache {
     @Volatile private var lastTrimAt = 0L
 
     private val inited = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val initLock = Any()
 
     fun init(context: android.content.Context) {
-        if (!inited.compareAndSet(false, true)) return
-        dir = java.io.File(context.cacheDir, "covers").apply { mkdirs() }
+        if (inited.get()) return
+        synchronized(initLock) {
+            if (inited.get()) return
+            try {
+                dir = java.io.File(context.cacheDir, "covers").apply { mkdirs() }
+                inited.set(true)
+            } catch (e: Exception) {
+                Logger.e("Cover", "缓存目录初始化失败: ${e.message}")
+            }
+        }
     }
 
     private fun md5(s: String): String {
