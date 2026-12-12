@@ -138,7 +138,9 @@ object AccountManager {
     /** 将登录态设为活跃(account + Http.cookie) */
     private fun activate(acc: AccountInfo) {
         account = acc
-        Http.cookie = acc.cookie
+        // 统一走指纹合并：登录 cookie 里若缺 buvid3/buvid4（部分登录路径会给精简 cookie），
+        // 所有请求就退化成无指纹裸请求，412 概率显著上升
+        Http.cookie = mergeFingerprint(acc.cookie)
         listener?.onLoginStateChanged(acc)
     }
 

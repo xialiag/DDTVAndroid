@@ -132,8 +132,11 @@ object Http {
                 setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
                 val ck = joinCookie(cookie, extraCookie)
                 if (ck.isNotEmpty()) setRequestProperty("Cookie", ck)
+                // Referer 白名单覆盖全部 B 站域名：原来只匹配 api.bilibili.com / bilivideo，
+                // api.live.bilibili.com（room_init/批量状态/弹幕服务器）裸奔无 Referer，
+                // 是 412 风控的高危特征之一（PCDN 裸 IP 走不到这里，另一条路径不加 Referer）
                 val ref = if (referer.isNotEmpty()) referer
-                else if (url.contains("api.bilibili.com") || url.contains("bilivideo")) "https://www.bilibili.com/" else ""
+                else if (url.contains("bilibili.com") || url.contains("bilivideo") || url.contains("hdslb.com")) "https://www.bilibili.com/" else ""
                 if (ref.isNotEmpty()) setRequestProperty("Referer", ref)
                 if (range.isNotEmpty()) setRequestProperty("Range", range)
                 if (body != null) {

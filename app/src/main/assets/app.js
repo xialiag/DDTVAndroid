@@ -1534,7 +1534,7 @@ function renderSettings() {
   const s=state.settings, body=$('#editorBody');
   body.innerHTML=`<div class="view">
     <h2>监控</h2>
-    <div class="switch-row"><div class="sw-text"><div class="sw-label">轮询间隔</div><div class="sw-desc">检测开播状态的频率</div></div>
+    <div class="switch-row"><div class="sw-text"><div class="sw-label">轮询间隔</div><div class="sw-desc">检测开播状态的频率（房间多建议 30~60 秒，过于频繁可能触发 B 站风控）</div></div>
       <div class="sw-right"><div id="setPoll"></div></div></div>
     <h2>录制</h2>
     <div class="switch-row"><div class="sw-text"><div class="sw-label">默认自动录制</div><div class="sw-desc">新添加房间默认开播自动录制</div></div>

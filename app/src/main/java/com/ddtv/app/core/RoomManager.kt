@@ -616,7 +616,9 @@ object RoomManager {
                     val base = settings.pollInterval.coerceIn(5, 3600)
                     val eff = if (pollFailStreak >= 3) minOf(base.toLong() * 4, 300L) else base.toLong()
                     if (eff != base.toLong()) Logger.w("Room", "轮询连续失败 ${pollFailStreak} 轮，退避到 ${eff}s")
-                    Thread.sleep(eff * 1000L)
+                    // 抖动 ±15%：严格等间隔的请求序列是很强的机器人特征
+                    val jitter = 0.85 + java.util.Random().nextDouble() * 0.3
+                    Thread.sleep((eff * 1000L * jitter).toLong())
                 } catch (_: InterruptedException) { break }
             }
             }, "RoomPoll").also { it.isDaemon = true; it.start() }
@@ -650,10 +652,14 @@ object RoomManager {
                 checkLiveTransition(card)
             } else {
                 // UID 查询失败（如未登录或接口异常）→ 单房间 room_init 兜底。
-                // 必须限频：批量一挂就对全房间每轮兜底，会把 IP 打进 412（雪崩）
+                // 两条保护，避免把 IP 打进 412（雪崩）：
+                //   1) 只兜底"在播/录制中"房间——未开播房间等批量接口恢复即可，
+                //      否则 17 个房间会一起扇出
+                //   2) 单房间限频 1 次/分钟
+                val important = card.liveStatus != 0 || LiveRecorder.isRecording(card.roomId)
                 val now = System.currentTimeMillis()
                 val lastTry = roomInitFallbackAt[card.roomId] ?: 0L
-                if (now - lastTry >= FALLBACK_MIN_INTERVAL_MS) {
+                if (important && now - lastTry >= FALLBACK_MIN_INTERVAL_MS) {
                     roomInitFallbackAt[card.roomId] = now
                     try {
                         val info = BiliLiveApi.roomInit(card.roomId)
