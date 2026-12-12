@@ -570,6 +570,8 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     @JavascriptInterface
     fun setSettings(json: String): String {
         return try {
+            // 参数来自 JS（调试工具/异常前端都可能传超大串）：限长防解析内存峰值
+            if (json.length > 64_000) return """{"code":-1,"msg":"设置数据过大"}"""
             val o = JSONObject(json)
             RoomManager.settings.apply {
                 // 必须限幅：负数会让 Thread.sleep 抛 IllegalArgumentException（该异常不被
@@ -1478,8 +1480,10 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
     @JavascriptInterface
     fun exportDanmakuSrt(path: String, format: String?): String {
         if (!isRecordPath(path)) return """{"code":-1,"msg":"非法路径"}"""
+        // 白名单：format 直接决定输出扩展名，未校验时会按任意串落盘
+        val fmt = format?.lowercase()?.takeIf { it == "srt" || it == "ass" || it == "assdm" }
         return try {
-            com.ddtv.app.core.DanmakuExport.exportForVideo(path, format)
+            com.ddtv.app.core.DanmakuExport.exportForVideo(path, fmt)
         } catch (e: Exception) {
             errWith(e, "生成字幕失败")
         }

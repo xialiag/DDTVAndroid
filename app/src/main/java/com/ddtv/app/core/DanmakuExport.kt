@@ -168,9 +168,10 @@ object DanmakuExport {
             val vf = File(videoPath)
             if (!vf.exists()) return """{"code":-1,"msg":"文件不存在"}"""
             val dir = vf.parentFile ?: return """{"code":-1,"msg":"无目录"}"""
-            val items = readDanmakuJsons(dir)
+            val startMs0 = videoStartMs(vf)
+            val items = readDanmakuForVideo(dir, startMs0)
             if (items.isEmpty()) return """{"code":-1,"msg":"该目录下没有弹幕数据(需先录制并落盘弹幕)"}"""
-            val startMs = videoStartMs(vf)
+            val startMs = startMs0
             val opts = optionsFromSettings()
             val text = when (f) {
                 "ass" -> buildAss(items, startMs, opts)
@@ -201,8 +202,36 @@ object DanmakuExport {
 
     /** 读目录下所有 danmu_*.json，合并弹幕条目 */
     private fun readDanmakuJsons(dir: File): List<DanmakuItem> {
+        return readDanmakuFiles(dir.listFiles { f -> f.name.matches(Regex("danmu_.*\\.json")) }?.toList() ?: emptyList())
+    }
+
+    /**
+     * 只挑与视频同属一次录制会话的弹幕文件。
+     * 同一天目录下可能有多个 danmu_*.json（每段录制一个），全量读会把别的段的
+     * 弹幕混进本视频的字幕，时间轴完全错位。
+     * 判据：文件首条弹幕时间落在视频开始时间前 5 分钟内、且最接近视频开始时间的那个。
+     */
+    private fun readDanmakuForVideo(dir: File, startMs: Long): List<DanmakuItem> {
+        val files = dir.listFiles { f -> f.name.matches(Regex("danmu_.*\\.json")) } ?: return emptyList()
+        var best: File? = null
+        var bestDelta = Long.MAX_VALUE
+        files.forEach { f ->
+            val first = try {
+                JSONObject(f.readText(Charsets.UTF_8)).optJSONArray("items")
+                    ?.optJSONObject(0)?.optLong("time", 0L) ?: 0L
+            } catch (_: Exception) { 0L }
+            if (first <= 0L) return@forEach
+            if (first < startMs - 5 * 60_000L) return@forEach   // 明显属于更早的一段
+            val delta = kotlin.math.abs(first - startMs)
+            if (delta < bestDelta) { best = f; bestDelta = delta }
+        }
+        val chosen = best ?: return emptyList()
+        return readDanmakuFiles(listOf(chosen))
+    }
+
+    private fun readDanmakuFiles(files: List<File>): List<DanmakuItem> {
         val out = ArrayList<DanmakuItem>()
-        dir.listFiles { f -> f.name.matches(Regex("danmu_.*\\.json")) }?.forEach { f ->
+        files.forEach { f ->
             try {
                 val o = JSONObject(f.readText(Charsets.UTF_8))
                 val arr = o.optJSONArray("items") ?: return@forEach

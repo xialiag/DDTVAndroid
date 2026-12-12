@@ -242,7 +242,7 @@ object ListenPlayer {
             player = p
         } catch (e: Exception) {
             Logger.e("Listen", "[player] 播放器构建失败: ${e.message}")
-            if (s == seq) finishError(roomId, "播放器初始化失败")
+            if (s == seq) finishError(roomId, "播放器初始化失败: ${e.message?.take(80) ?: e.javaClass.simpleName}")
         }
     }
 

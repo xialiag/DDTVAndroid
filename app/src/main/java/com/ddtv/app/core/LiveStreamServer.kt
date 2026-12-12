@@ -209,7 +209,8 @@ object LiveStreamServer {
                 // 空初始体：退回读者计数，等有数据再试，避免占用配额
                 LiveStreamRelay.detach(attached.first)
             }
-            Thread.sleep(100)
+            // 250ms 一次：waitForStream 里要拿录制线程的 running 锁，100ms 高频争用
+            Thread.sleep(250)
         }
         return null
     }

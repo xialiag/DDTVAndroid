@@ -1183,7 +1183,18 @@ object RoomManager {
     }
 
     private fun sanitizeFileName(name: String): String {
-        return name.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifEmpty { "Live" }
+        val cleaned = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifEmpty { "Live" }
+        // 目录名同样受 255 字节限制：主播名异常长时截断，避免 mkdirs 失败后
+        // 整场录制写不进去（目录建不出来的错误还很隐蔽）
+        if (cleaned.toByteArray(Charsets.UTF_8).size <= 180) return cleaned
+        val sb = StringBuilder()
+        var bytes = 0
+        for (c in cleaned) {
+            val b = c.toString().toByteArray(Charsets.UTF_8).size
+            if (bytes + b > 180) break
+            sb.append(c); bytes += b
+        }
+        return sb.toString().trim().ifEmpty { "Live" }
     }
 
     fun getRecentDanmaku(roomId: Long, limit: Int = 100): List<DanmakuItem> {

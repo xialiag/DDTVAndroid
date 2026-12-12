@@ -1327,7 +1327,19 @@ object LiveRecorder {
     }
 
     private fun sanitize(name: String): String {
-        return name.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifEmpty { "Live" }
+        val cleaned = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifEmpty { "Live" }
+        // 单段文件名上限 255 字节（f2fs/ext4）：{NAME}_{TIME}_{TITLE} 展开后中文标题
+        // 很容易叠加到超长，createNewFile 抛 ENAMETOOLONG 会让整段录制失败。
+        // 按 UTF-8 字节截到 180（给时间戳/扩展名留余量），不切断多字节字符
+        if (cleaned.toByteArray(Charsets.UTF_8).size <= 180) return cleaned
+        val sb = StringBuilder()
+        var bytes = 0
+        for (c in cleaned) {
+            val b = c.toString().toByteArray(Charsets.UTF_8).size
+            if (bytes + b > 180) break
+            sb.append(c); bytes += b
+        }
+        return sb.toString().trim().ifEmpty { "Live" }
     }
 }
 
