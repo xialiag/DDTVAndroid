@@ -1615,7 +1615,8 @@ function renderSettings() {
     <h2>退出</h2>
     <div class="switch-row"><div class="sw-text"><div class="sw-label">完全退出应用</div><div class="sw-desc">停止录制/听直播/监控与所有后台任务，并关闭保活，之后不会自动拉起</div></div>
       <div class="sw-right"><button class="btn btn-danger btn-sm" onclick="exitApp()">退出</button></div></div>
-    <div class="btn-row tight"><button class="btn btn-sec btn-sm" onclick="checkUpdateNow()">${ic('refresh',12)} 检查更新</button>
+    <div class="btn-row tight"><button class="btn btn-sec btn-sm" onclick="AndroidBridge.selfTestNet()">${ic('alert',12)} 网络自检</button>
+      <button class="btn btn-sec btn-sm" onclick="checkUpdateNow()">${ic('refresh',12)} 检查更新</button>
       <span class="toolbar-text">当前版本 ${esc(state.version||'')}</span></div>
     <div class="btn-row"><button class="btn btn-sec btn-sm" onclick="renderFaq()">${ic('alert',12)} 常见问题</button></div></div>`;
   // 自定义下拉(替代原生 select)
@@ -2093,6 +2094,23 @@ function onNativeEvent(evt) {
     case 'search_result': applySearchResult(evt); break;
     // 原生侧关键失败反馈（开始录制失败/文件损坏等），此前只进日志用户看不到
     case 'toast': toast(evt.msg||'', evt.level==='err'?'err':evt.level==='info'?'ok':'warn'); break;
+    case 'selftest': {
+      // 网络自检结果：直接列出三个接口的状态码/错误，用户截图即可定位
+      const r = evt.result || {};
+      const line = k => {
+        const v = r[k] || {};
+        return k + ': ' + (v.ok ? 'OK 200' : ('HTTP ' + v.http + ' ' + (v.err || '') + ' ' + (v.msg || '')));
+      };
+      showModal({
+        title: '网络自检',
+        msg: [line('roomInit'), line('statusBatch'), line('nav'),
+              'cookie: buvid3=' + (r.cookieHasBuvid3 ? '有' : '无') + ', SESSDATA=' + (r.cookieHasSess ? '有' : '无') + ', len=' + (r.cookieLen || 0),
+              'UA: ' + (r.ua || '')].join('\n'),
+        okText: '复制', cancelText: '关闭',
+        onOk: () => { try { AndroidBridge.copyText([line('roomInit'), line('statusBatch'), line('nav')].join('\n')); toast('已复制','ok'); } catch(e){} }
+      });
+      break;
+    }
     case 'follow_groups':
       // 异步分组加载完成；只刷新分组标签，不整页重渲染（避免重复触发 loadFollowUsers 与递归风险）
       {

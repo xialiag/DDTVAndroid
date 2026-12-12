@@ -526,6 +526,18 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
 
     // ============ 设置 ============
 
+    /** 网络自检：用真实 Http 栈打 3 个接口，返回状态码/响应体片段（远端排障用） */
+    @JavascriptInterface
+    fun selfTestNet(): String {
+        return try {
+            val rid = RoomManager.getRooms().firstOrNull()?.roomId ?: 1L
+            Thread({
+                try { pushToJs(JSONObject().apply { put("type", "selftest"); put("result", com.ddtv.app.core.BiliLiveApi.selfTest(rid)) }.toString()) } catch (_: Exception) {}
+            }, "SelfTest").apply { isDaemon = true; start() }
+            """{"code":1,"msg":"自检中，稍后弹出结果"}"""
+        } catch (e: Exception) { err(e) }
+    }
+
     /** 轮询健康：前端据此区分"确实 0 个在播"与"状态获取失败" */
     @JavascriptInterface
     fun getPollHealth(): String = try {

@@ -596,6 +596,46 @@ object BiliLiveApi {
         }
     }
 
+    /**
+     * 网络自检：用 App 的真实 Http 栈（同 UA / Referer / Cookie / 指纹）打一次
+     * room_init 与批量接口，把状态码与响应体片段原样报出来。
+     * 目的：远端设备出现 4xx 时，不用猜是风控还是指纹，直接看码与 body。
+     */
+    fun selfTest(roomId: Long): org.json.JSONObject {
+        val out = org.json.JSONObject()
+        fun probe(name: String, url: String, isPost: Boolean = false) {
+            try {
+                val body = if (isPost) {
+                    Http.postJson(url, "{\"uids\":[]}", referer = "$LIVE_WEB_DOMAIN/")
+                } else {
+                    Http.get(url)
+                }
+                out.put(name, org.json.JSONObject().apply {
+                    put("ok", true)
+                    put("http", 200)
+                    put("body", body.replace(Regex("\\s+"), " ").take(160))
+                })
+            } catch (e: Exception) {
+                val code = (e as? Http.HttpException)?.code ?: -1
+                out.put(name, org.json.JSONObject().apply {
+                    put("ok", false)
+                    put("http", code)
+                    put("err", e.javaClass.simpleName)
+                    put("msg", (e.message ?: "").replace(Regex("\\s+"), " ").take(200))
+                })
+            }
+        }
+        probe("roomInit", "$LIVE_DOMAIN/room/v1/Room/room_init?id=$roomId")
+        probe("statusBatch", "$LIVE_DOMAIN/room/v1/Room/get_status_info_by_uids", isPost = true)
+        probe("nav", "$MAIN_DOMAIN/x/web-interface/nav")
+        return out.apply {
+            put("cookieHasBuvid3", Http.cookie.contains("buvid3="))
+            put("cookieHasSess", Http.cookie.contains("SESSDATA="))
+            put("cookieLen", Http.cookie.length)
+            put("ua", Http.userAgent.take(40))
+        }
+    }
+
     /** 直连 room_init 查真实直播状态(绕开内存卡片可能残留的旧值)；失败返回 null */
     fun queryLiveStatus(roomId: Long): Int? {
         val info = roomInit(roomId) ?: return null
