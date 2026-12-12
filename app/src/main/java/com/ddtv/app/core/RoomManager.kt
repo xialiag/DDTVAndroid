@@ -519,6 +519,7 @@ object RoomManager {
         val card = synchronized(lock) {
             danmakuBuffer.remove(roomId)  // 清理弹幕缓冲，释放内存
             liveDanmakuCount.remove(roomId)
+            roomInitFallbackAt.remove(roomId)
             liveDanmakuCapped.remove(roomId)
             liveDanmakuFiles.remove(roomId)?.let { try { it.delete() } catch (_: Exception) {} }
             danmakuCooldown.remove(roomId)  // 否则重新添加该房间时冷却会错误生效
@@ -558,6 +559,14 @@ object RoomManager {
     // ============ 轮询检测（移植 DetectRoom.RoomLoopDetection） ============
 
     private val pollLock = Any()
+    /**
+     * 单房间 room_init 兜底的最小间隔。批量接口失败后原实现对"每个房间每一轮"都兜底一次，
+     * 17 个房间 × 15 秒 = 68 次/分钟，直接把 IP 打进 B 站 412，之后连批量接口也永久失败
+     * （雪崩）。限到每房间 1 次/分钟：兜底请求量降 4 倍，仍能保证 1 分钟内状态收敛。
+     */
+    private val roomInitFallbackAt = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+    private const val FALLBACK_MIN_INTERVAL_MS = 60_000L
+
     /** 轮询健康：最近一次"至少一个房间状态成功更新"的时刻与连续失败轮数（0 起） */
     @Volatile private var pollLastOkAt = 0L
     @Volatile private var pollFailStreak = 0
@@ -602,7 +611,12 @@ object RoomManager {
                     }
                 }
                 try {
-                    Thread.sleep(settings.pollInterval.coerceIn(5, 3600) * 1000L)
+                    // 连续失败退避：接口被风控时按原间隔继续打只会让 IP 越陷越深。
+                    // 失败 >=3 轮后间隔放大 4 倍（上限 5 分钟），恢复成功即回到正常间隔
+                    val base = settings.pollInterval.coerceIn(5, 3600)
+                    val eff = if (pollFailStreak >= 3) minOf(base.toLong() * 4, 300L) else base.toLong()
+                    if (eff != base.toLong()) Logger.w("Room", "轮询连续失败 ${pollFailStreak} 轮，退避到 ${eff}s")
+                    Thread.sleep(eff * 1000L)
                 } catch (_: InterruptedException) { break }
             }
             }, "RoomPoll").also { it.isDaemon = true; it.start() }
@@ -635,15 +649,21 @@ object RoomManager {
                 anyUpdated = true
                 checkLiveTransition(card)
             } else {
-                // UID 查询失败（如未登录或接口异常）→ 单房间 room_init 兜底
-                try {
-                    val info = BiliLiveApi.roomInit(card.roomId)
-                    if (info != null) {
-                        applyRoomInit(card, info)
-                        anyUpdated = true
-                        checkLiveTransition(card)
-                    }
-                } catch (_: Exception) {}
+                // UID 查询失败（如未登录或接口异常）→ 单房间 room_init 兜底。
+                // 必须限频：批量一挂就对全房间每轮兜底，会把 IP 打进 412（雪崩）
+                val now = System.currentTimeMillis()
+                val lastTry = roomInitFallbackAt[card.roomId] ?: 0L
+                if (now - lastTry >= FALLBACK_MIN_INTERVAL_MS) {
+                    roomInitFallbackAt[card.roomId] = now
+                    try {
+                        val info = BiliLiveApi.roomInit(card.roomId)
+                        if (info != null) {
+                            applyRoomInit(card, info)
+                            anyUpdated = true
+                            checkLiveTransition(card)
+                        }
+                    } catch (_: Exception) {}
+                }
             }
             notifyRoomUpdate(card.roomId)
             // 安全网：真实直播(status 1)未断但录制意外停止（线程异常、文件被外部删除等）时自动重启；手动停止的房间不打扰。
