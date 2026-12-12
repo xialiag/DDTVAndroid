@@ -28,7 +28,17 @@ object Http {
     private val reqPeak = java.util.concurrent.atomic.AtomicInteger(0)
     private const val WINDOW_MS = 60_000L
 
-    private fun countRequest() {
+    private val reqPoll = java.util.concurrent.atomic.AtomicInteger(0)
+    private val reqHeartbeat = java.util.concurrent.atomic.AtomicInteger(0)
+    private val reqOther = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** 按 URL 粗分类计数：风控排障时能直接看出是轮询多还是心跳多 */
+    private fun countRequest(url: String) {
+        when {
+            url.contains("get_status_info_by_uids") || url.contains("room_init") -> reqPoll.incrementAndGet()
+            url.contains("live-trace") || url.contains("x25Kn") || url.contains("heartbeat") -> reqHeartbeat.incrementAndGet()
+            else -> reqOther.incrementAndGet()
+        }
         val now = System.currentTimeMillis()
         val start = reqWindowStart.get()
         if (start == 0L) { reqWindowStart.compareAndSet(0L, now); return }
@@ -47,6 +57,9 @@ object Http {
         put("perMin", reqInWindow.get())
         put("lastMin", reqLastWindow.get())
         put("peak", reqPeak.get())
+        put("poll", reqPoll.get())
+        put("heartbeat", reqHeartbeat.get())
+        put("other", reqOther.get())
     }.toString()
 
     /** 非 2xx 响应：带状态码，供上层识别 412/403 风控并触发指纹刷新 */
@@ -127,7 +140,7 @@ object Http {
                 doOutput = true
             }
             conn.outputStream.use { it.write(body) }
-            countRequest()
+            countRequest(url)
             return decodeStream(conn, openStream(conn))
         } catch (e: Exception) {
             val code = try { conn?.responseCode } catch (_: Exception) { null }
@@ -176,7 +189,7 @@ object Http {
                 }
             }
             if (body != null) conn.outputStream.use { it.write(body) }
-            countRequest()
+            countRequest(url)
             return decodeStream(conn, openStream(conn))
         } catch (e: Exception) {
             // 非 2xx 一定要带状态码与响应体片段：只报 FileNotFoundException 时

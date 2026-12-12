@@ -1562,7 +1562,7 @@ function renderSettings() {
     <div class="switch-row"><div class="sw-text"><div class="sw-label">修复后删除源文件</div><div class="sw-desc">修复/转码成功后删除原始文件</div></div>
       <label class="switch"><input type="checkbox" id="setRepDel" onchange="saveSettings()"><span class="slider"></span></label></div>
     <h2>账号</h2>
-    <div class="switch-row"><div class="sw-text"><div class="sw-label">小心心<span class="sw-badge" id="hbBadge"></span></div><div class="sw-desc">观看时长上报(计入粉丝勋章亲密度)。开启后所有在播房间都会上报，<b>主播能在人气/观众中看到你</b>；需登录。</div></div>
+    <div class="switch-row"><div class="sw-text"><div class="sw-label">小心心<span class="sw-badge" id="hbBadge"></span></div><div class="sw-desc">观看时长上报(计入粉丝勋章亲密度)。开启后所有在播房间都会上报，<b>主播能在人气/观众中看到你</b>；需登录。每个在播房间约 2 次请求/分钟，房间多且遇到风控时可临时关闭。</div></div>
       <label class="switch"><input type="checkbox" id="setHeartGlobal" onchange="saveSettings()"><span class="slider"></span></label></div>
     <h2>弹幕</h2>
     <div class="switch-row"><div class="sw-text"><div class="sw-label">新房间默认连接弹幕</div><div class="sw-desc">默认关闭。开启后新加房间自动连弹幕(登录态下会以你的账号进入该直播间,主播可见)</div></div>

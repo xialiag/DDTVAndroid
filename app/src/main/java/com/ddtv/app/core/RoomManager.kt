@@ -566,6 +566,8 @@ object RoomManager {
      */
     private val roomInitFallbackAt = java.util.concurrent.ConcurrentHashMap<Long, Long>()
     private const val FALLBACK_MIN_INTERVAL_MS = 60_000L
+    /** 上次自动降频提示的目标间隔（避免每轮刷日志） */
+    @Volatile private var lastAutoThrottleNote = 0L
 
     /** 轮询健康：最近一次"至少一个房间状态成功更新"的时刻与连续失败轮数（0 起） */
     @Volatile private var pollLastOkAt = 0L
@@ -614,8 +616,22 @@ object RoomManager {
                     // 连续失败退避：接口被风控时按原间隔继续打只会让 IP 越陷越深。
                     // 失败 >=3 轮后间隔放大 4 倍（上限 5 分钟），恢复成功即回到正常间隔
                     val base = settings.pollInterval.coerceIn(5, 3600)
-                    val eff = if (pollFailStreak >= 3) minOf(base.toLong() * 4, 300L) else base.toLong()
-                    if (eff != base.toLong()) Logger.w("Room", "轮询连续失败 ${pollFailStreak} 轮，退避到 ${eff}s")
+                    // 房间多时自动降频：批量状态查询是 1 次/轮，但"每分钟请求数"里
+                    // 轮询本身仍随间隔线性增长。>10 房间至少 30s、>20 房间至少 60s，
+                    // 把稳态请求量压在 B 站安全区间（用户手动设更小也按此下限走）
+                    val roomCount = rooms.size
+                    val autoMin = when {
+                        roomCount > 20 -> 60L
+                        roomCount > 10 -> 30L
+                        else -> 0L
+                    }
+                    val baseEff = maxOf(base.toLong(), autoMin)
+                    if (autoMin > base.toLong() && lastAutoThrottleNote != autoMin) {
+                        lastAutoThrottleNote = autoMin
+                        Logger.i("Room", "监控 $roomCount 个房间，轮询自动降频到 ${autoMin}s（可在设置调整）")
+                    }
+                    val eff = if (pollFailStreak >= 3) minOf(baseEff * 4, 300L) else baseEff
+                    if (eff != baseEff) Logger.w("Room", "轮询连续失败 ${pollFailStreak} 轮，退避到 ${eff}s")
                     // 抖动 ±15%：严格等间隔的请求序列是很强的机器人特征
                     val jitter = 0.85 + java.util.Random().nextDouble() * 0.3
                     Thread.sleep((eff * 1000L * jitter).toLong())
