@@ -134,6 +134,7 @@ object BiliLiveApi {
             obj.getJSONObject("data")
         } catch (e: Exception) {
             Logger.w("Api", "room_init 异常 room=$roomId: ${e.message}")
+            onRiskIfHttp4xx(e)
             null
         }
     }
@@ -182,6 +183,7 @@ object BiliLiveApi {
             }
         } catch (e: Exception) {
             Logger.w("Api", "get_status_info_by_uids 异常: ${e.message}")
+            onRiskIfHttp4xx(e)
         }
         return result
     }
@@ -637,6 +639,24 @@ object BiliLiveApi {
     // 完整指纹 cookie 缓存（buvid3/buvid4/b_lsid/_uuid/b_nut）
     // 412 风控根因是缺少这些指纹 cookie（BBDown 注释），登录/关键请求带上有助于降低风控概率
     @Volatile private var fingerprintCookie: String? = null
+
+    /** 最近一次因 4xx 触发身份刷新的时刻（冷却 60s，防自愈风暴） */
+    @Volatile private var lastIdentityRefreshAt = 0L
+
+    /**
+     * 4xx（412 风控 / 403 防盗链 / 429 限流）自愈：作废 WBI 密钥与设备指纹，
+     * 下一次请求会重新拉 nav 与 fingerprint，避免"指纹被拉黑后永久 4xx"。
+     */
+    fun onRiskIfHttp4xx(e: Throwable) {
+        val ex = e as? Http.HttpException ?: return
+        if (ex.code !in intArrayOf(403, 412, 429)) return
+        val now = System.currentTimeMillis()
+        if (now - lastIdentityRefreshAt < 60_000L) return
+        lastIdentityRefreshAt = now
+        invalidateWbiKey()
+        fingerprintCookie = null
+        Logger.w("Api", "接口返回 ${ex.code}（风控/限流），已作废 WBI 与设备指纹，下次请求重新获取")
+    }
 
     /**
      * 生成完整 B站指纹 cookie 字符串（buvid3 + buvid4 + b_lsid + _uuid + b_nut）

@@ -84,6 +84,7 @@ object RoomManager {
     @Volatile var outputDir: java.io.File = java.io.File("")
 
     private val inited = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var initAt = System.currentTimeMillis()
 
     /** 幂等初始化：LiveService/BootReceiver 冷启动路径（无 Activity）也会调，
      * 与 MainActivity 的重复调用靠 CAS 去重，先到者生效 */
@@ -557,6 +558,24 @@ object RoomManager {
     // ============ 轮询检测（移植 DetectRoom.RoomLoopDetection） ============
 
     private val pollLock = Any()
+    /** 轮询健康：最近一次"至少一个房间状态成功更新"的时刻与连续失败轮数（0 起） */
+    @Volatile private var pollLastOkAt = 0L
+    @Volatile private var pollFailStreak = 0
+
+    /** 轮询是否已"明显陈旧"：连续 2 轮无任何状态更新，或距上次成功超过 3 个间隔。
+     *  接口 4xx/断网时前端不能把"状态未知"显示成"0 个直播间"——用户会以为房间被删了。 */
+    fun pollHealthJson(): String {
+        val now = System.currentTimeMillis()
+        val interval = (settings.pollInterval.coerceIn(5, 3600)) * 1000L
+        val stale = pollFailStreak >= 2 ||
+            (pollLastOkAt > 0 && now - pollLastOkAt > interval * 3) ||
+            (pollLastOkAt == 0L && now - initAt > interval * 3)
+        return org.json.JSONObject().apply {
+            put("stale", stale)
+            put("lastOkAt", pollLastOkAt)
+            put("failStreak", pollFailStreak)
+        }.toString()
+    }
 
     fun startPolling() {
         synchronized(pollLock) {
@@ -568,11 +587,16 @@ object RoomManager {
             while (running.get()) {
                 // 重入保护：上一轮未结束则跳过本轮
                 if (pollingNow.compareAndSet(false, true)) {
+                    // pollOnce 返回是否"至少成功更新了一个房间"：全失败时累加 streak，
+                    // 供前端把状态栏从"0 个直播间"改成"状态获取失败"
+                    var anyOk = false
                     try {
-                        pollOnce()
+                        anyOk = pollOnce()
                     } catch (e: Exception) {
                         Logger.w("Room", "轮询异常: ${e.message}")
                     } finally {
+                        if (anyOk) { pollLastOkAt = System.currentTimeMillis(); pollFailStreak = 0 }
+                        else pollFailStreak++
                         pollingNow.set(false)
                         isFirstRound = false
                     }
@@ -595,9 +619,10 @@ object RoomManager {
         }
     }
 
-    private fun pollOnce() {
+    private fun pollOnce(): Boolean {
         val list = getRooms()
-        if (list.isEmpty()) return
+        if (list.isEmpty()) return true   // 无房间不算失败
+        var anyUpdated = false
         // 批量查询（按 UID）
         val statusMap = BiliLiveApi.getStatusInfoByUids(list.map { it.uid })
         list.forEach { card ->
@@ -607,6 +632,7 @@ object RoomManager {
             val data = statusMap[card.uid]
             if (data != null) {
                 applyStatusInfo(card, data)
+                anyUpdated = true
                 checkLiveTransition(card)
             } else {
                 // UID 查询失败（如未登录或接口异常）→ 单房间 room_init 兜底
@@ -614,6 +640,7 @@ object RoomManager {
                     val info = BiliLiveApi.roomInit(card.roomId)
                     if (info != null) {
                         applyRoomInit(card, info)
+                        anyUpdated = true
                         checkLiveTransition(card)
                     }
                 } catch (_: Exception) {}
@@ -641,6 +668,7 @@ object RoomManager {
                 Logger.w("Room", "[${card.name}] 轮询处理异常: ${e.message}")
             }
         }
+        return anyUpdated
     }
 
     /** 开播/下播事件判定（含首轮强制触发）；轮播(2)不算直播：不录制/不连弹幕/不上报心跳 */

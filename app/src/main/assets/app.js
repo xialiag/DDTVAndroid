@@ -2030,7 +2030,16 @@ function updateStatusbar() {
   const rec=state.rooms.filter(r=>r.recState==='recording').length;
   $('#sbRec').textContent=rec+' 录制中';
   $('#sbDot').className='sb-dot'+(rec>0?' run':'');
-  $('#sbWatch').textContent='监控 '+state.rooms.length+' 房间';
+  // 轮询陈旧（接口 4xx/断网）时，房间列表可能是旧快照：显示"状态未知"，
+  // 避免把"获取失败"显示成"0 个直播间"让用户以为房间被删/后台坏了
+  let stale=false;
+  try { const h=JSON.parse(AndroidBridge.getPollHealth()); stale=!!h.stale; } catch(e){}
+  state._pollStale = stale;
+  const liveN=(state.rooms||[]).filter(r=>r.liveStatus===1||r.liveStatus===2).length;
+  $('#sbWatch').textContent = stale
+    ? ('监控 '+state.rooms.length+' 房间 · 状态获取失败')
+    : ('监控 '+state.rooms.length+' 房间 · '+liveN+' 在播');
+  if (stale) $('#sbWatch').classList.add('txt-warn'); else $('#sbWatch').classList.remove('txt-warn');
   const s=state.settings;
   if(s){
     $('#sbPoll').textContent='轮询 '+s.pollInterval+'s';

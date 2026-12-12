@@ -526,6 +526,10 @@ class DDTVBridge(private val context: Context, private val webView: WebView) {
 
     // ============ 设置 ============
 
+    /** 轮询健康：前端据此区分"确实 0 个在播"与"状态获取失败" */
+    @JavascriptInterface
+    fun getPollHealth(): String = try { RoomManager.pollHealthJson() } catch (e: Exception) { """{"stale":false,"lastOkAt":0,"failStreak":0}""" }
+
     @JavascriptInterface
     fun getSettings(): String {
         val s = RoomManager.settings

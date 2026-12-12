@@ -19,6 +19,10 @@ object Http {
         "Bilibili/8980200 (Android ${android.os.Build.VERSION.RELEASE}; ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}; com.bilibili.app.blue; 8980200) " +
             "Dalvik/2.1.0 (Linux; U; Android ${android.os.Build.VERSION.RELEASE}; Build/${android.os.Build.ID})"
 
+    /** 非 2xx 响应：带状态码，供上层识别 412/403 风控并触发指纹刷新 */
+    class HttpException(val code: Int, url: String, body: String) :
+        java.io.IOException("HTTP $code ${url.substringBefore('?')} ${body.replace(Regex("\\s+"), " ").take(120)}")
+
     /** GET 文本，自动解压 */
     fun get(url: String, extraCookie: String = "", referer: String = "", ua: String = userAgent): String {
         val bytes = getBytes(url, "GET", null, extraCookie, referer, ua = ua)
@@ -95,7 +99,14 @@ object Http {
             conn.outputStream.use { it.write(body) }
             return decodeStream(conn, openStream(conn))
         } catch (e: Exception) {
-            Logger.e("Http", "POST请求失败 $url: ${e.javaClass.simpleName}: ${e.message}")
+            val code = try { conn?.responseCode } catch (_: Exception) { null }
+            val snippet = try {
+                conn?.errorStream?.use { it.readBytes().toString(Charsets.UTF_8).replace(Regex("\\s+"), " ").take(160) }
+            } catch (_: Exception) { null }
+            Logger.e("Http", "POST请求失败 $url: ${e.javaClass.simpleName}: ${e.message}" +
+                (if (code != null) " [http=$code]" else "") +
+                (if (!snippet.isNullOrBlank()) " body=$snippet" else ""))
+            if (code != null && code !in 200..399) throw HttpException(code, url, snippet ?: "")
             throw e
         } finally {
             conn?.disconnect()
@@ -133,7 +144,16 @@ object Http {
             if (body != null) conn.outputStream.use { it.write(body) }
             return decodeStream(conn, openStream(conn))
         } catch (e: Exception) {
-            Logger.e("Http", "请求失败 $url: ${e.javaClass.simpleName}: ${e.message}")
+            // 非 2xx 一定要带状态码与响应体片段：只报 FileNotFoundException 时
+            // 无法区分 412 风控 / 403 防盗链 / 404，远端排障等于盲猜
+            val code = try { conn?.responseCode } catch (_: Exception) { null }
+            val snippet = try {
+                conn?.errorStream?.use { it.readBytes().toString(Charsets.UTF_8).replace(Regex("\\s+"), " ").take(160) }
+            } catch (_: Exception) { null }
+            Logger.e("Http", "请求失败 $url: ${e.javaClass.simpleName}: ${e.message}" +
+                (if (code != null) " [http=$code]" else "") +
+                (if (!snippet.isNullOrBlank()) " body=$snippet" else ""))
+            if (code != null && code !in 200..399) throw HttpException(code, url, snippet ?: "")
             throw e
         } finally {
             conn?.disconnect()
